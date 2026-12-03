@@ -510,11 +510,23 @@ pub fn prompt(
     } else {
         ""
     };
+    let perf = if o.pillars.contains(&"custo") {
+        "\n\nCustos & Performance, procure no código:
+- a mesma chamada HTTP/gRPC/SDK feita mais de uma vez no mesmo fluxo ou request, que poderia ser feita uma vez e reaproveitada (variável, cache por request, memoização);
+- cliente HTTP ou conexão criado a cada chamada em vez de reaproveitado (pool, keep-alive);
+- o mesmo evento ou mensagem (Pub/Sub, fila, webhook) consumido ou processado mais de uma vez: dois subscribers fazendo o mesmo trabalho, reprocessamento sem idempotência, publicação duplicada;
+- N+1: chamada ou query dentro de loop que caberia em lote;
+- chamadas independentes feitas em série que poderiam ser paralelas;
+- leitura ou cálculo pesado repetido sem cache, e polling onde caberia evento.
+Achado de chamada ou consumo repetido cita cada ponto que repete com `arquivo:linha`, e o impact estima o desperdício (chamadas por request, processamentos por evento). Com um ponto só, confidence baixa."
+    } else {
+        ""
+    };
     format!(
         "Você é arquiteto de software e engenheiro de segurança sênior auditando {repo} em modo SOMENTE LEITURA.
 Escopo: {scope}.
 Leia também Dockerfile, .gitlab-ci.yml, k8s/, .env.example, README e CLAUDE.md. Siga o CLAUDE.md do repo.
-Pilares: {pil}.{prod}
+Pilares: {pil}.{prod}{perf}
 
 Regras:
 1. Só reporte o que você VERIFICOU no código: cite arquivo:linha e o trecho. Suspeita sem evidência não entra.
@@ -550,7 +562,9 @@ pub fn verify_prompt(f: &[Finding], decisions: &str) -> String {
         .join("\n\n");
     format!(
         "Verifique adversarialmente estes achados de auditoria. Para cada um, leia o código citado e responda: isto se sustenta? \
-Descarte (holds=false) o que não se confirma no código, o que é falso positivo (query parametrizada, valor fake de teste, rota paginada) \
+Descarte (holds=false) o que não se confirma no código, o que é falso positivo (query parametrizada, valor fake de teste, rota paginada), \
+a repetição de chamada ou consumo de evento que o código mostra ser intencional ou já mitigada \
+(retry, releitura para consistência, cache ou dedup em outra camada, consumidor idempotente, consumidores com propósitos diferentes), \
 e o que contradiz uma destas decisões já tomadas (cite [[nome]] no why):
 {decisions}
 
@@ -1434,6 +1448,23 @@ mod tests {
             }
             .open()
         );
+    }
+
+    #[test]
+    fn checklist_de_otimizacao_so_com_custo() {
+        let o = |pillars| Opts {
+            inc: false,
+            base: String::new(),
+            pillars,
+            budget: 1.,
+            prod: false,
+        };
+        let com = prompt("r", &o(vec!["custo"]), "", &[], &[], "");
+        assert!(com.contains("chamada HTTP") && com.contains("evento ou mensagem"));
+        let sem = prompt("r", &o(vec!["sec"]), "", &[], &[], "");
+        assert!(!sem.contains("chamada HTTP"));
+        let v = verify_prompt(&[f("perf(x): y")], "");
+        assert!(v.contains("cache") && v.contains("idempotente"));
     }
 
     #[test]
