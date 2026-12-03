@@ -156,7 +156,7 @@ Usa o mesmo contrato do `~/vault/CLAUDE.md`:
 - **Etapas:**
   1. mapa (ripwire);
   2. uma análise por pilar;
-  3. verificação adversarial de cada achado;
+  3. verificação adversarial de cada achado (descarta repetição de chamada ou consumo intencional ou já mitigada: retry, cache ou dedup em outra camada, consumidor idempotente, propósitos diferentes);
   4. dedup contra os work items deste repo e de repos irmãos, e contra as decisões do vault.
 - **Work item:** título `[P0–P3] tipo(escopo): …`, labels `bug | security | tech-debt | scalability | size:*`, corpo com `## Problema`, `## Evidência`, `## Correção sugerida`, `## Impacto`.
 
@@ -166,6 +166,8 @@ Você é arquiteto de software e engenheiro de segurança sênior auditando {rep
 Escopo: {incremental: arquivos de `git diff {sha}...HEAD` e quem os chama/é chamado (1 salto) | completo: repo inteiro}.
 Leia também Dockerfile, .gitlab-ci.yml, k8s/, .env.example, README e CLAUDE.md. Siga o CLAUDE.md do repo.
 Pilares: {lista marcada}.
+{se custo: Custos & Performance, procure no código: chamada HTTP/gRPC/SDK repetida no mesmo fluxo; cliente ou conexão criado a cada chamada; evento ou mensagem consumido ou processado mais de uma vez; N+1; chamadas independentes em série; leitura ou cálculo repetido sem cache e polling onde caberia evento.
+ Achado de repetição cita cada ponto com arquivo:linha e estima o desperdício no impact; com um ponto só, confiança baixa.}
 
 Regras:
 1. Só reporte o que você VERIFICOU no código: cite arquivo:linha e o trecho.
