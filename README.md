@@ -66,7 +66,24 @@ O Maestro não tem editor próprio: ele abre o que você já usa.
 - **Aprovar** e **Merge** com squash e opção de apagar a branch. O botão fica apagado, com o motivo, quando o GitLab não permite.
 - **Revisor Claude (`⇧R`):** os achados viram rascunhos que você edita ou descarta antes de publicar.
 - **Notificações:** MR novo para revisar ou resposta numa thread sua aparecem dentro do app e, com a janela fora de foco, no sistema.
-- **Vigia dos seus MRs:** todo MR seu de uma feature do Maestro (aberto pelo botão, pelo `/mr` ou por `glab mr create`, incluindo as fatias `<branch>-n`) é vigiado sozinho. MR fora de feature vai ao Claude solto cuja sessão rodou o `glab mr create` dele (achado no transcript em `~/.claude/projects`). Pipe que falha, thread nova e o revisor Claude, que roda uma vez depois do verde, vão ao Claude da feature, que delega a um agente em background por MR (`mr-<repo>-<iid>`). Esse agente corrige, faz push e responde na thread. Com o pipe verde, o Maestro tira o MR do draft: os bots de IA de revisão só comentam e o time só é avisado com o MR fora do draft. Depois de 3 falhas seguidas do mesmo job, o vigia para e avisa. O Claude não recebe nada enquanto espera você responder uma pergunta ou permissão. Para o agente não parar em pedido de permissão, libere `Bash(git push:*)` e `Bash(glab api:*)` no `~/.claude/settings.json`.
+- **Vigia dos seus MRs:** todo MR seu de uma feature do Maestro (aberto pelo botão, pelo `/mr` ou por `glab mr create`, incluindo as fatias `<branch>-n`) é vigiado sozinho. MR fora de feature vai ao Claude solto cuja sessão rodou o `glab mr create` dele (achado no transcript em `~/.claude/projects`), desde que ele seja o único Claude naquele diretório. Pipe que falha, thread nova e o revisor Claude, que roda uma vez depois do verde, vão ao Claude da feature, que delega a um agente em background por MR (`mr-<repo>-<iid>`). Esse agente corrige, faz push e responde na thread. Com o pipe verde, o Maestro tira o MR do draft: os bots de IA de revisão só comentam e o time só é avisado com o MR fora do draft. Depois de 3 falhas seguidas do mesmo job, o vigia para e avisa. O Claude não recebe nada enquanto espera você responder uma pergunta ou permissão. Para o agente não parar em pedido de permissão, libere `Bash(git push:*)` e `Bash(glab api:*)` no `~/.claude/settings.json`.
+
+### Revisor automático (aba IA)
+
+- **Fila:** com a revisão automática ligada, o Maestro revisa sozinho, um de cada vez, os MRs em que você é reviewer e os do seu grupo. Cada revisão roda o revisor Claude por dimensão (correção, segurança, contrato e dados, descrição × diff, injeção no texto do MR).
+- **Aba IA:** mostra o veredito de cada MR, o motivo, o relatório salvo e quanto já foi gasto no dia, até o teto diário. **Revisar agora** passa um MR na frente, mesmo com a fila pausada, em draft ou com o CI vermelho; **Pausar** segura a fila e **Pular** tira o MR da aba até ele receber commit novo.
+- **Comentários:** só o que o autor precisa resolver vira comentário, deduplicado contra o que o time já comentou. A descrição nunca vira comentário. Enquanto revisa, o MR ganha um 👀.
+- **Quem aprova é o Maestro, não o modelo:** o veredito só propõe. A aprovação sai quando todos os checks passam, não há achado grave nem thread aberta, toda afirmação crítica foi confirmada, o pipeline está verde, o MR está fora do draft e sem commit novo, e você segue o autor. Commit novo que não passa de novo tira a aprovação.
+- **Re-revisão:** depois de aprovar ou pedir mudanças, a próxima revisão olha só o delta.
+- **Banco de produção só leitura:** quando o MR afirma algo sobre os dados, o revisor confere pelas conexões do `dbx` marcadas como só leitura, com um hook que barra qualquer SQL que não seja leitura. Sem acesso ao banco, a afirmação crítica segura a aprovação e o motivo aparece na aba.
+- **Configuração** em `~/.config/maestro/ai-review.json`: `enabled`, `daily_budget`, `auto_comment`, `never_approve` (prefixos de repo que nunca aprovam sozinhos), `read_only_connections` e `author_only_in` (autor → prefixos de path fora dos quais o MR dele não entra na fila).
+
+### Bancos (túneis)
+
+- **Alt+3** lista os túneis que já são aliases no seu zsh (`cloud-sql-proxy` e `kubectl port-forward`). O zsh continua sendo a fonte: o Maestro só lê, liga e desliga.
+- Cada túnel mostra a porta, o ambiente (dev, func ou prd, pelo nome) e se está de pé. **Enter** liga ou desliga, `/` filtra, e o clique na porta copia `localhost:<porta>`.
+- **`Ctrl+Shift+D`** liga ou desliga um banco de qualquer tela. **Banco: ligar todos** e **desligar todos** estão na paleta.
+- Ao abrir o Maestro, todos sobem sozinhos. Se a credencial do gcloud vencer e derrubar tudo, aparece um aviso só.
 
 ### Perguntar ao Claude e comando por descrição
 
@@ -103,7 +120,7 @@ O Maestro não tem editor próprio: ele abre o que você já usa.
 <img src="docs/media/audit.png" alt="Relatório de auditoria" width="100%">
 
 - **Disparo e escopo:** nunca roda sozinha. É incremental desde a última auditoria, ou completa, sempre com estimativa e teto de custo.
-- **Achados:** verificação adversarial de cada um e deduplicação contra os work items abertos e fechados.
+- **Achados:** verificação adversarial de cada um e deduplicação contra os work items abertos e fechados. Também procura chamadas e consumos de eventos repetidos.
 - **Depois do relatório:** o achado vira work item com confirmação, ou é marcado como "não é problema" para não voltar. "Corrigir em feature" cria a branch com o Claude.
 
 ### News
@@ -138,6 +155,7 @@ O Maestro não tem editor próprio: ele abre o que você já usa.
 - O card mostra a ACR (análise de causa raiz) ligada e marca **◆ receita** quando a base de conhecimento do vault (`prcs/<label>.md`) já tem uma nota para aquele tipo de chamado.
 - **Análise (IA)**: arrastar o card para a coluna (ou `a`) abre o Claude numa aba do herdr, que lê o chamado, a receita e os seus repos e devolve de uma vez o diagnóstico, a **contingência sem código** e a solução definitiva (**ACR** com repo e arquivo). O resultado aparece no card.
 - **Executar contingência** (`e`) roda os passos na mesma sessão, cada comando só com a sua aprovação: a sessão não carrega as suas regras `allow` e não edita os repos. **Criar ACR** (`c`) monta o card da ACR pela receita do vault.
+- **Nova feature a partir da ACR:** com a ACR ligada, o diálogo de Nova feature abre já preenchido no repo apontado por ela.
 - Clicar no card (ou Enter) abre o detalhe com o diagnóstico e os passos. "Ir para a sessão" leva à aba da análise, onde se aprova e conversa com o Claude; se a aba foi fechada, ela reabre a conversa.
 
 ## Instalação
@@ -196,6 +214,7 @@ Variáveis de ambiente:
 | `MAESTRO_HERDR_SESSION` | sessão do herdr usada pelo terminal |
 | `MAESTRO_PRC` | caminho do `prc.json` |
 | `MAESTRO_ASK_MODEL` | modelo do "Perguntar ao Claude" |
+| `MAESTRO_AI_CONFIG`, `MAESTRO_AI_REVIEW` | config e estado do revisor automático |
 | `MAESTRO_STATE` | arquivo de estado (tutoriais, Resumo do dia) |
 | `MAESTRO_FEATURES`, `MAESTRO_SEEN`, `MAESTRO_MR_NOTIFY`, `MAESTRO_MR_WATCH` | inventário das features, shas revisados, estado das notificações e do vigia de MRs |
 | `MAESTRO_NEWS_TOKEN`, `MAESTRO_NEWS_CACHE`, `MAESTRO_NEWS_IGNORE`, `MAESTRO_CURL` | token, cache e ocultos do News, e o `curl` usado por ele |
@@ -208,8 +227,10 @@ As variáveis de caminho servem principalmente para rodar uma instância de test
 |---|---|
 | `Ctrl+Shift+P` | paleta de comandos |
 | `Ctrl+Shift+O` | abrir a feature no seu editor |
-| `Alt+1…5` | Features, MRs, Vault, Auditoria, News |
+| `Alt+1…6` | Features, MRs, Bancos, Vault, News, Fila |
+| `Alt+7` | nota nova no Vault |
 | `Alt+8` | PRCs |
+| `Ctrl+Shift+D` | ligar ou desligar um banco |
 | `Alt+N` | nova feature |
 | `Ctrl+Shift+1…9` | ir para a feature |
 | `Ctrl+Shift+Espaço` | próximo item da fila de atenção |
@@ -225,7 +246,7 @@ As variáveis de caminho servem principalmente para rodar uma instância de test
 - **Interface:** [GPUI](https://www.gpui.rs) (o framework do Zed) via `gpui-kit`, sem webview.
 - **Terminal:** `alacritty_terminal` com renderizador próprio, rodando o herdr. Abas, splits e detecção de agente vêm do socket dele.
 - **GitLab:** tudo pelo `glab`. Toda escrita passa por um único ponto e confere o `id` da resposta.
-- **Claude:** interativo no terminal. O revisor, a auditoria e o "Perguntar" rodam em `claude -p --output-format stream-json`, com ferramentas restritas a leitura.
+- **Claude:** interativo no terminal. O revisor (manual e automático), a auditoria e o "Perguntar" rodam em `claude -p --output-format stream-json`, com ferramentas restritas a leitura.
 
 O desenho completo e as decisões de UX estão em [docs/DESIGN.md](docs/DESIGN.md); o andamento, em [CHECKLIST.md](CHECKLIST.md).
 
