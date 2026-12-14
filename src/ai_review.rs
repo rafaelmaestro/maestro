@@ -20,6 +20,8 @@ pub struct Config {
     pub read_only_connections: Vec<String>,
     /// autor → prefixos de path: fora deles, MR desse autor não entra na revisão automática
     pub author_only_in: std::collections::HashMap<String, Vec<String>>,
+    /// ferramentas MCP só de leitura de uma base de conhecimento (nomes exatos)
+    pub knowledge_tools: Vec<String>,
 }
 
 impl Default for Config {
@@ -31,6 +33,7 @@ impl Default for Config {
             never_approve: vec!["ctbz/devops/".into()],
             read_only_connections: vec![],
             author_only_in: Default::default(),
+            knowledge_tools: vec![],
         }
     }
 }
@@ -89,17 +92,24 @@ pub fn db(cfg: &Config) -> Option<Db> {
     if cfg.read_only_connections.is_empty() {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
-    let exe = crate::feature::sh_quote(&exe.to_string_lossy());
     Some(Db {
         mcp: json!({ "mcpServers": { "dbx": dbx_server()? } }).to_string(),
-        settings: json!({ "hooks": { "PreToolUse": [ {
-            "matcher": "mcp__dbx__.*",
+        settings: guard_settings()?,
+        connections: cfg.read_only_connections.clone(),
+    })
+}
+
+/// O hook que passa toda ferramenta MCP pelo `maestro sql-guard`: sem o strict, os MCPs do usuário carregam junto.
+pub fn guard_settings() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = crate::feature::sh_quote(&exe.to_string_lossy());
+    Some(
+        json!({ "hooks": { "PreToolUse": [ {
+            "matcher": "mcp__.*",
             "hooks": [ { "type": "command", "command": format!("{exe} sql-guard") } ]
         } ] } })
         .to_string(),
-        connections: cfg.read_only_connections.clone(),
-    })
+    )
 }
 
 const WRITE_WORDS: &[&str] = &[
@@ -220,8 +230,20 @@ pub fn sql_guard(stdin: &str, allowed: &[String]) -> Option<String> {
     None
 }
 
+/// Ferramenta da base de conhecimento passa; o resto cai no `sql_guard`, que nega o que não é do banco.
+pub fn mcp_guard(stdin: &str, cfg: &Config) -> Option<String> {
+    let tool = serde_json::from_str::<Value>(stdin).ok()?["tool_name"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_default();
+    if cfg.knowledge_tools.contains(&tool) {
+        return None;
+    }
+    sql_guard(stdin, &cfg.read_only_connections)
+}
+
 pub fn guard_main(stdin: &str) {
-    if let Some(r) = sql_guard(stdin, &Config::load().read_only_connections) {
+    if let Some(r) = mcp_guard(stdin, &Config::load()) {
         println!(
             "{}",
             json!({ "hookSpecificOutput": {
@@ -259,6 +281,28 @@ mod tests {
         ] {
             assert!(read_only_sql(bad).is_some(), "{bad}");
         }
+    }
+
+    #[test]
+    fn guard_so_libera_a_base_listada_e_o_banco() {
+        let cfg = Config {
+            knowledge_tools: vec!["mcp__kb__search".into()],
+            read_only_connections: vec!["PRD - x".into()],
+            ..Config::default()
+        };
+        let ev = |t: &str, i: Value| json!({"tool_name": t, "tool_input": i}).to_string();
+        assert_eq!(
+            mcp_guard(&ev("mcp__kb__search", json!({"q": "x"})), &cfg),
+            None
+        );
+        assert!(mcp_guard(&ev("mcp__kb__add_note", json!({})), &cfg).is_some());
+        assert!(mcp_guard(&ev("mcp__outro__ler", json!({})), &cfg).is_some());
+        let q = |sql: &str| json!({"connection_name": "PRD - x", "sql": sql});
+        assert_eq!(
+            mcp_guard(&ev("mcp__dbx__dbx_execute_query", q("select 1")), &cfg),
+            None
+        );
+        assert!(mcp_guard(&ev("mcp__dbx__dbx_execute_query", q("delete from t")), &cfg).is_some());
     }
 
     #[test]

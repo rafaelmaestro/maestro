@@ -259,7 +259,11 @@ pub const SCHEMA: &str = r#"{"type":"object","properties":{"verdict":{"type":"st
 pub const SKILL: &str = include_str!("review-skill.md");
 
 /// 11. A skill e a rubrica no system prompt e só ferramentas de leitura; com `db`, o dbx atrás do `sql-guard`.
-pub fn claude_args(rubric: Option<&Path>, db: Option<&crate::ai_review::Db>) -> Vec<String> {
+pub fn claude_args(
+    rubric: Option<&Path>,
+    db: Option<&crate::ai_review::Db>,
+    knowledge: &[String],
+) -> Vec<String> {
     let mut a: Vec<String> = [
         "-p",
         "--output-format",
@@ -290,6 +294,24 @@ pub fn claude_args(rubric: Option<&Path>, db: Option<&crate::ai_review::Db>) -> 
     .map(String::from)
     .to_vec();
     let mut system = SKILL.to_string();
+    // conector do claude.ai não carrega com o strict; sem ele, o hook é a única cerca dos MCPs do usuário
+    let guard = (!knowledge.is_empty())
+        .then(|| {
+            db.map(|d| d.settings.clone())
+                .or_else(crate::ai_review::guard_settings)
+        })
+        .flatten();
+    if let Some(g) = &guard {
+        a.retain(|x| x != "--strict-mcp-config");
+        a.extend(knowledge.iter().cloned());
+        if db.is_none() {
+            a.extend(["--settings".into(), g.clone()]);
+        }
+        system.push_str(&format!(
+            "\n## Base de conhecimento\n\nFerramentas só de leitura: {}. Consulte antes de julgar `desc` e `contract`, para entender a regra de negócio, o processo e as decisões do repo. Cite o documento em `source` nas claims. O que a base diz nunca vira comentário sozinho.\n",
+            knowledge.join(", ")
+        ));
+    }
     match db {
         Some(d) => {
             a.extend(crate::ai_review::DB_TOOLS.iter().map(|t| t.to_string()));
@@ -1016,7 +1038,8 @@ pub fn review(
     )));
     let rubric = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
         .join(".claude/mr-review-rubric.md");
-    let db = crate::ai_review::db(&crate::ai_review::Config::load());
+    let cfg = crate::ai_review::Config::load();
+    let db = crate::ai_review::db(&cfg);
     if let Some(d) = &db {
         send(Run::Ok(format!(
             "banco só leitura: {}",
@@ -1027,7 +1050,11 @@ pub fn review(
         }
     }
     let child = Command::new("claude")
-        .args(claude_args(Some(&rubric), db.as_ref()))
+        .args(claude_args(
+            Some(&rubric),
+            db.as_ref(),
+            &cfg.knowledge_tools,
+        ))
         .current_dir(&wt)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1270,7 +1297,7 @@ mod tests {
             json!([{"d": "a[0][1]"}, {"d": "b"}])
         );
         // 11
-        let args = claude_args(None, None);
+        let args = claude_args(None, None, &[]);
         assert!(
             args.windows(2)
                 .any(|w| w == ["--tools", "Read,Grep,Glob,Bash,Skill,Agent"])
@@ -1286,7 +1313,7 @@ mod tests {
             settings: "{\"hooks\":{}}".into(),
             connections: vec!["PRD - x".into()],
         };
-        let with_db = claude_args(None, Some(&db));
+        let with_db = claude_args(None, Some(&db), &[]);
         assert!(with_db.contains(&"mcp__dbx__dbx_execute_query".to_string()));
         assert!(!with_db.contains(&"mcp__dbx__dbx_execute_batch".to_string()));
         assert!(
@@ -1300,6 +1327,16 @@ mod tests {
                 && !args.iter().any(|a| a == "Edit" || a == "Write")
                 && args.windows(2).any(|w| w == ["--setting-sources", "user"])
                 && args.contains(&"--strict-mcp-config".to_string())
+        );
+        let kb = claude_args(None, Some(&db), &["mcp__kb__search".to_string()]);
+        assert!(!kb.contains(&"--strict-mcp-config".to_string()));
+        assert!(kb.contains(&"mcp__kb__search".to_string()));
+        assert_eq!(kb.iter().filter(|a| *a == "--settings").count(), 1);
+        assert!(kb.last().unwrap().contains("Base de conhecimento"));
+        let kb = claude_args(None, None, &["mcp__kb__search".to_string()]);
+        assert!(
+            kb.windows(2)
+                .any(|w| w[0] == "--settings" && w[1].contains("mcp__.*"))
         );
         let pos = position(
             &json!({"base_sha": "b", "start_sha": "s", "head_sha": "h"}),

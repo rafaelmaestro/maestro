@@ -466,6 +466,13 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - Desvio: o "Ver como fica no celular" do diálogo é só do protótipo (demonstração); o app não tem.
 - Extensão do protótipo: a tela do celular não existia; usa os mesmos tokens do `:root`. Publicado em claude.ai/artifact/N8zbGP664BMZGS6fxJCnDP
 
+## Revisor com base de conhecimento
+
+- [x] `knowledge_tools` na config do revisor; com a lista vazia, os args ficam iguais aos de antes
+- [x] Sem `--strict-mcp-config` só com a lista preenchida; hook `mcp__.*` libera só a base listada e o banco só leitura
+- [x] Ponta a ponta com `claude -p`: base listada responde, MCP fora da lista é negado pelo hook
+- [ ] Revisão real com a base, conferindo uma claim com `source` da base
+
 ## Backlog (não entra sem decisão)
 
 - Conflitos entre features (ripwire branch conflicts)
