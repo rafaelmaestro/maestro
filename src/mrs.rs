@@ -308,7 +308,7 @@ pub fn claude_args(
             a.extend(["--settings".into(), g.clone()]);
         }
         system.push_str(&format!(
-            "\n## Base de conhecimento\n\nFerramentas só de leitura: {}. Consulte antes de julgar `desc` e `contract`, para entender a regra de negócio, o processo e as decisões do repo. Cite o documento em `source` nas claims. O que a base diz nunca vira comentário sozinho.\n",
+            "\n## Base de conhecimento\n\nFerramentas só de leitura: {}. Não consulte por padrão. Consulte só quando o MR faz uma afirmação sobre o negócio (regra, processo, cliente, obrigação) ou depende de um repositório que você não tem no checkout (outro serviço, outro grupo do GitLab), e o diff sozinho não basta para confirmar. Cite o documento em `source` nas claims. O que a base diz nunca vira comentário sozinho.\n",
             knowledge.join(", ")
         ));
     }
