@@ -131,7 +131,10 @@ impl State {
             .filter(|d| {
                 let n = &d["notes"][0];
                 let bot_note = mr::is_bot(author(n)) && n["resolvable"] != true;
+                // o juiz (auto-aprovação, rebase...) posta com conta de gente
+                let juiz = n["body"].as_str().is_some_and(|b| b.contains("<!-- juiz-"));
                 n["system"] != true
+                    && !juiz
                     && !bot_note
                     && (n["resolvable"] != true || n["resolved"] != true)
             })
@@ -477,6 +480,21 @@ fn cites(text: &str, url: &str) -> bool {
         .any(|(i, _)| !text[i + url.len()..].starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// O Claude que recebe o vigia. Claude solto (`loose`): só o do cwd exato e único, porque o dono pode ser `~`
+/// e todo Claude abaixo dele casaria; os transcripts não dizem qual pane abriu o MR.
+pub fn pane_for<'a>(
+    agents: &'a [crate::herdr::Agent],
+    owner: &Path,
+    loose: bool,
+) -> Option<&'a crate::herdr::Agent> {
+    if !loose {
+        return agents.iter().find(|a| Path::new(&a.cwd).starts_with(owner));
+    }
+    let mut hits = agents.iter().filter(|a| Path::new(&a.cwd) == owner);
+    let a = hits.next()?;
+    hits.next().is_none().then_some(a)
+}
+
 /// (worktree do MR, worktree do Claude da feature) de cada MR seu que é de uma feature do Maestro.
 pub fn owners(rows: &[Row]) -> Vec<(Row, PathBuf, PathBuf)> {
     let invs = crate::feature::inventories();
@@ -577,6 +595,16 @@ mod tests {
     }
 
     #[test]
+    fn aviso_do_juiz_nao_dispara() {
+        let mut s = fresh();
+        let d = json!([{ "id": "a", "notes": [{ "id": 5, "author": { "username": "ana" }, "body": "Revisão do juiz concluída\n\n<!-- juiz-auto-aprovacao 6fa2 -->" }] }]);
+        assert!(
+            s.events("g/p!1", &detail("running", 7), &Value::Null, &d, "eu")
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn thread_resolvida_nao_dispara() {
         let mut s = fresh();
         let d = json!([{ "id": "a", "notes": [{ "id": 5, "author": { "username": "ana" }, "resolvable": true, "resolved": true }] }]);
@@ -673,6 +701,28 @@ mod tests {
         let u = "https://gitlab.com/g/p/-/merge_requests/31";
         assert!(cites("abri https://gitlab.com/g/p/-/merge_requests/31)", u));
         assert!(!cites("https://gitlab.com/g/p/-/merge_requests/316", u));
+    }
+
+    #[test]
+    fn claude_solto_so_no_cwd_exato_e_unico() {
+        let ag = |p: &str, c: &str| crate::herdr::Agent {
+            pane_id: p.into(),
+            tab_id: String::new(),
+            workspace_id: String::new(),
+            agent: "claude".into(),
+            agent_status: crate::herdr::Status::Idle,
+            terminal_title_stripped: None,
+            cwd: c.into(),
+            focused: false,
+        };
+        let home = Path::new("/home/u");
+        let outro = [ag("1", "/home/u/repos/outro")];
+        assert!(pane_for(&outro, home, true).is_none());
+        assert_eq!(pane_for(&outro, home, false).unwrap().pane_id, "1");
+        let um = [outro[0].clone(), ag("2", "/home/u")];
+        assert_eq!(pane_for(&um, home, true).unwrap().pane_id, "2");
+        let dois = [um[0].clone(), um[1].clone(), ag("3", "/home/u")];
+        assert!(pane_for(&dois, home, true).is_none());
     }
 
     #[test]
