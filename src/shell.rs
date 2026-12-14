@@ -2089,11 +2089,8 @@ impl Shell {
         let Some(s) = self.sidebar.clone() else {
             return;
         };
-        let agent = s
-            .read(cx)
-            .agents
-            .iter()
-            .find(|a| std::path::Path::new(&a.cwd).starts_with(&owner))
+        let loose = self.watch.panes.get(&key) == Some(&owner);
+        let agent = mr_watch::pane_for(&s.read(cx).agents, &owner, loose)
             .map(|a| (a.pane_id.clone(), a.agent_status));
         // sem Claude da feature, esperando você (pergunta, permissão) ou com outro envio no ar para o mesmo pane:
         // nada é marcado e a próxima volta tenta de novo (achados, que não se recalculam, esperam em `watch_later`)
