@@ -440,8 +440,13 @@ fn push(dir: &Path, source: &str, memo: &mut Value) -> Vec<String> {
         memo["conflict"] = json!(false);
         return vec![];
     }
-    if git(dir, &["rebase", "-q", &remote]).is_err() {
+    if let Err(e) = git(dir, &["rebase", "-q", &remote]) {
+        let conflict =
+            git(dir, &["diff", "--name-only", "--diff-filter=U"]).is_ok_and(|f| !f.is_empty());
         let _ = git(dir, &["rebase", "--abort"]);
+        if !conflict {
+            return vec![format!("rebase em {source} falhou: {e}")];
+        }
         memo["conflict"] = json!(true);
         return vec![format!("conflito com {source}: não fiz push")];
     }
@@ -996,7 +1001,7 @@ mod tests {
         let root = tmp(name);
         sh(
             &root,
-            "git init -q --bare -b main remote.git && git init -q -b main repo && cd repo && git remote add origin $(cd .. && pwd)/remote.git && echo a > a.txt && git add -A && git commit -qm init && git push -q origin main && git checkout -q -b feat && git push -q origin feat",
+            "git init -q --bare -b main remote.git && git init -q -b main repo && cd repo && git remote add origin $(cd .. && pwd)/remote.git && git config user.email t@t && git config user.name t && echo a > a.txt && git add -A && git commit -qm init && git push -q origin main && git checkout -q -b feat && git push -q origin feat",
         );
         (root.clone(), root.join("repo"))
     }
