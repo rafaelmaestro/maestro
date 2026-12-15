@@ -7,6 +7,7 @@
 </head>
 <body>
 <title>Maestro IDE</title>
+<meta name="claude:search" content="Protótipo interativo da IDE Maestro, um ambiente de terminal escuro com features, MRs, agentes e vault. Navegue pelos modos, abra o detalhe de cada agente e simule ações. Parece um editor de código com barra lateral e painéis.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
@@ -3319,6 +3320,7 @@ const H=feat('health');
 run(H,[[4000,'dot','⏺ Update(src/app.ts)','Escrevendo'],[600,'out','  ⎿  Updated src/app.ts with 2 additions'],[1500,'dot','⏺ Bash(npm test)','Testando'],[1800,'out','  ⎿  Tests: 14 passed, 14 total'],
   [800,'dotw','⏺ Pronto: GET /health responde 200 com o banco ok e 503 sem ele.']],()=>setSt(H,'done','pronto pra revisar'));
 $('#rzL').onmousedown=e=>startResize(e,'L'); $('#rzR').onmousedown=e=>startResize(e,'R');
+const goHash=()=>{ if(location.hash==='#agentes') setMode('agents'); }; goHash(); addEventListener('hashchange',goHash);
 </script>
 
 </body>
