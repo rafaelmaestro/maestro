@@ -503,6 +503,15 @@ fn mark_sent(path: &str, source: &str, note: u64) {
     }
 }
 
+/// Só resolve a thread que acabou de receber resposta nesta execução.
+fn to_resolve(out: &Output, replied: &[String]) -> Vec<String> {
+    out.resolve
+        .iter()
+        .filter(|t| replied.contains(t))
+        .cloned()
+        .collect()
+}
+
 fn trace(path: &str, job: u64) -> String {
     Command::new("glab")
         .args([
@@ -651,6 +660,7 @@ impl Kind for Mergeavel {
             return lines;
         };
         let (ok, bad) = valid_replies(out, &m.discussions);
+        let mut replied = vec![];
         for r in ok {
             let at = format!("{}/discussions/{}/notes", base(&path, iid), r.thread);
             match mrs::write("POST", &at, &json!({ "body": r.body })) {
@@ -662,6 +672,7 @@ impl Kind for Mergeavel {
                     if let Some(n) = first {
                         mark_sent(&path, &source, n);
                     }
+                    replied.push(r.thread.clone());
                     lines.push(format!("respondi a thread {}", short(&r.thread, 8)));
                 }
                 Err(e) => lines.push(format!("não consegui responder a thread: {e}")),
@@ -671,6 +682,13 @@ impl Kind for Mergeavel {
             lines.push(format!(
                 "ignorei {bad} resposta(s) para thread que não está aberta neste MR"
             ));
+        }
+        for t in to_resolve(out, &replied) {
+            let at = format!("{}/discussions/{t}", base(&path, iid));
+            match mrs::write("PUT", &at, &json!({ "resolved": true })) {
+                Ok(_) => lines.push(format!("resolvi a thread {}", short(&t, 8))),
+                Err(e) => lines.push(format!("não consegui resolver a thread: {e}")),
+            }
         }
         for j in m.jobs.as_array().into_iter().flatten() {
             let (Some(id), Some(name)) = (j["id"].as_u64(), j["name"].as_str()) else {
@@ -980,6 +998,16 @@ mod tests {
         };
         let (ok, bad) = valid_replies(&out, &json!([disc("t1", &[("ana", "?")])]));
         assert_eq!((ok.len(), bad), (1, 1));
+    }
+
+    #[test]
+    fn resolve_only_replied() {
+        let out = Output {
+            resolve: vec!["t1".into(), "t2".into()],
+            ..Output::default()
+        };
+        assert_eq!(to_resolve(&out, &["t1".into()]), vec!["t1".to_string()]);
+        assert!(to_resolve(&out, &[]).is_empty());
     }
 
     #[test]

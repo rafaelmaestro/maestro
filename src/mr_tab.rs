@@ -276,7 +276,11 @@ impl MrTab {
                         .child(div().flex_1())
                         .child(button(t, "mr-agent", "Abrir em Agentes", false).on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(Event::OpenAgent(key.clone()));
-                        }))),
+                        })))
+                        .child(button(t, "mr-agent-web", "Abrir no GitLab ↗", false).on_click({
+                            let url = m.web_url.clone();
+                            move |_, _, _| crate::spawn_reaped(std::process::Command::new("xdg-open").arg(&url))
+                        })),
                 )
                 .children(rows)
                 .child(div().text_size(px(12.)).text_color(t.muted).child(
