@@ -68,15 +68,16 @@ O Maestro não tem editor próprio: ele abre o que você já usa.
 - **Notificações:** MR novo para revisar ou resposta numa thread sua aparecem dentro do app e, com a janela fora de foco, no sistema.
 - **Vigia dos seus MRs:** todo MR seu de uma feature do Maestro (aberto pelo botão, pelo `/mr` ou por `glab mr create`, incluindo as fatias `<branch>-n`) é vigiado sozinho. MR fora de feature vai ao Claude solto cuja sessão rodou o `glab mr create` dele (achado no transcript em `~/.claude/projects`), desde que ele seja o único Claude naquele diretório. Pipe que falha, thread nova e o revisor Claude, que roda uma vez depois do verde, vão ao Claude da feature, que delega a um agente em background por MR (`mr-<repo>-<iid>`). Esse agente corrige, faz push e responde na thread. Com o pipe verde, o Maestro tira o MR do draft: os bots de IA de revisão só comentam e o time só é avisado com o MR fora do draft. Depois de 3 falhas seguidas do mesmo job, o vigia para e avisa. O Claude não recebe nada enquanto espera você responder uma pergunta ou permissão. Para o agente não parar em pedido de permissão, libere `Bash(git push:*)` e `Bash(glab api:*)` no `~/.claude/settings.json`.
 
-### Revisor automático (aba IA)
+### Nitzsche, o revisor automático
 
-- **Fila:** com a revisão automática ligada, o Maestro revisa sozinho, um de cada vez, os MRs em que você é reviewer e os do seu grupo. Cada revisão roda o revisor Claude por dimensão (correção, segurança, contrato e dados, descrição × diff, injeção no texto do MR).
-- **Aba IA:** mostra o veredito de cada MR, o motivo, o relatório salvo e quanto já foi gasto no dia, até o teto diário. **Revisar agora** passa um MR na frente, mesmo com a fila pausada, em draft ou com o CI vermelho; **Pausar** segura a fila e **Pular** tira o MR da aba até ele receber commit novo.
+- **Um agente por MR:** com a revisão automática ligada, o Nitzsche cuida de cada MR em que você é reviewer e dos do seu grupo, no modo Agentes, ao lado do Mergeável. Cada revisão roda o revisor Claude por dimensão (correção, segurança, contrato e dados, descrição × diff, injeção no texto do MR), só com ferramentas de leitura, os outros repos locais e a base de conhecimento.
+- **Para revisar:** cada linha mostra o retrato e o veredito (na fila, revisando, comentou, aprovou, revise você). O clique abre o detalhe no modo Agentes, com Diff, Contexto, Comentários e Aprovação. **Revisar agora** roda já, mesmo em draft ou com o CI vermelho; **Pular** segura o MR até o próximo commit; **Pausar** segura o agente.
+- **Revise você:** quando o gate segura a aprovação, o MR vai para *Precisa de você* com o motivo, e sai quando você revisa ou pula.
 - **Comentários:** só o que o autor precisa resolver vira comentário, deduplicado contra o que o time já comentou. A descrição nunca vira comentário. Enquanto revisa, o MR ganha um 👀.
 - **Quem aprova é o Maestro, não o modelo:** o veredito só propõe. A aprovação sai quando todos os checks passam, não há achado grave nem thread aberta, toda afirmação crítica foi confirmada, o pipeline está verde, o MR está fora do draft e sem commit novo, e você segue o autor. Commit novo que não passa de novo tira a aprovação.
 - **Re-revisão:** depois de aprovar ou pedir mudanças, a próxima revisão olha só o delta.
-- **Banco de produção só leitura:** quando o MR afirma algo sobre os dados, o revisor confere pelas conexões do `dbx` marcadas como só leitura, com um hook que barra qualquer SQL que não seja leitura. Sem acesso ao banco, a afirmação crítica segura a aprovação e o motivo aparece na aba.
-- **Configuração** em `~/.config/maestro/ai-review.json`: `enabled`, `daily_budget`, `auto_comment`, `never_approve` (prefixos de repo que nunca aprovam sozinhos), `read_only_connections` e `author_only_in` (autor → prefixos de path fora dos quais o MR dele não entra na fila).
+- **Banco de produção só leitura:** quando o MR afirma algo sobre os dados, o revisor confere pelas conexões do `dbx` marcadas como só leitura, com um hook que barra qualquer SQL que não seja leitura. Sem acesso ao banco, a afirmação crítica segura a aprovação e o motivo aparece no detalhe.
+- **Configuração** em `~/.config/maestro/ai-review.json`: `enabled`, `auto_comment`, `never_approve` (prefixos de repo que nunca aprovam sozinhos), `read_only_connections` e `author_only_in` (autor → prefixos de path fora dos quais o MR dele não ganha Nitzsche). O gasto conta no teto do dia dos agentes.
 
 ### Bancos (túneis)
 
@@ -214,7 +215,7 @@ Variáveis de ambiente:
 | `MAESTRO_HERDR_SESSION` | sessão do herdr usada pelo terminal |
 | `MAESTRO_PRC` | caminho do `prc.json` |
 | `MAESTRO_ASK_MODEL` | modelo do "Perguntar ao Claude" |
-| `MAESTRO_AI_CONFIG`, `MAESTRO_AI_REVIEW` | config e estado do revisor automático |
+| `MAESTRO_AI_CONFIG` | config do revisor automático |
 | `MAESTRO_STATE` | arquivo de estado (tutoriais, Resumo do dia) |
 | `MAESTRO_FEATURES`, `MAESTRO_SEEN`, `MAESTRO_MR_NOTIFY`, `MAESTRO_MR_WATCH` | inventário das features, shas revisados, estado das notificações e do vigia de MRs |
 | `MAESTRO_NEWS_TOKEN`, `MAESTRO_NEWS_CACHE`, `MAESTRO_NEWS_IGNORE`, `MAESTRO_CURL` | token, cache e ocultos do News, e o `curl` usado por ele |

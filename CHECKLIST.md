@@ -488,6 +488,14 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - Teste real na sessão `maestro-test` (app de verdade, glab e claude falsos, tudo isolado por env): os agentes rodam sozinhos na abertura sem nenhum pane; mascote com o retrato e "Agentes 1"/"Fila 1"; modo Agentes igual ao protótipo; resposta digitada → mesma sessão (`--resume`), commit publicado em `feat` e resposta postada na thread; "Ver no terminal" abriu o workspace e segurou o agente por duas voltas com pendência nova, e ao fechar ele rodou; Pausar segurou por duas voltas; no modo Agentes o mascote não aparece. O `claude` do terminal aberto é o real do zsh de login (parou na pergunta de confiança), como a memória avisa
 - 8.3 conferida no código: o motor não usa `agent.prompt`; o único `pane.send_text` digita `claude --resume` no terminal que o "Ver no terminal" acabou de criar
 
+## Agentes: Nitzsche (revisor)
+
+- [x] Protótipo: Nitzsche no modo Agentes e veredito em "Para revisar", sem a aba "Revisão IA"
+- [x] Identidade: `agents/nitzsche/agent.json` (perfil do revisor de hoje + base de conhecimento), `prompt.md`, retratos
+- [x] Kind `src/nitzsche.rs`: elegíveis, itens por sha, publish pelo gate, Revisar agora e Pular
+- [x] Modo MRs sem a aba IA; migração do `ai-review.json`
+- [ ] Verificação: clippy, testes, teste real na sessão `maestro-test`, PR com CI verde
+
 ## Backlog (não entra sem decisão)
 
 - Conflitos entre features (ripwire branch conflicts)

@@ -1659,10 +1659,11 @@ impl Shell {
                 mrs_view::Event::Notify(text, key) => {
                     this.notify_mr(text.clone(), key.clone(), window, cx)
                 }
-                mrs_view::Event::Mine(me, rows) => {
-                    let (me, rows) = (me.clone(), rows.clone());
-                    this.agents.update(cx, |a, cx| a.tick(me, rows, cx));
+                mrs_view::Event::Mine(me, rows, review) => {
+                    let (me, rows, review) = (me.clone(), rows.clone(), review.clone());
+                    this.agents.update(cx, |a, cx| a.tick(me, rows, review, cx));
                 }
+                mrs_view::Event::Agent(k) => this.run(Cmd::Agents(Some(k.clone())), window, cx),
             },
         )
         .detach();

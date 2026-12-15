@@ -42,12 +42,6 @@ pub fn config_path() -> PathBuf {
 }
 
 impl Config {
-    pub fn save(&self) {
-        let p = config_path();
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(p, serde_json::to_string_pretty(self).unwrap());
-    }
-
     pub fn out_of_scope(&self, author: &str, path: &str) -> bool {
         self.author_only_in
             .get(author.trim_start_matches('@'))
@@ -463,9 +457,15 @@ pub struct Entry {
     pub last: Option<(String, String)>,
     /// hash da descrição revisada: se o check `desc` reprovou e ela mudou, revisa de novo
     pub desc: u64,
+    /// `approve`, `threads`, `changes` ou `human` (revise você)
+    pub decision: String,
+    /// "Pular": não revisa esta sha
+    pub skip_sha: String,
+    /// "Revisar agora": revisa esta sha inteira, mesmo em draft ou com CI vermelho
+    pub force_sha: String,
 }
 
-fn hash(s: &str) -> u64 {
+pub fn hash(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
@@ -473,7 +473,7 @@ fn hash(s: &str) -> u64 {
 }
 
 /// A descrição segurou a aprovação e o autor já editou: vale revisar de novo, mesmo sem commit.
-fn desc_redo(e: &Entry, desc: &str) -> bool {
+pub fn desc_redo(e: &Entry, desc: &str) -> bool {
     e.approved_sha.as_deref() != Some(e.sha.as_str())
         && e.desc != hash(desc)
         && e.report.as_ref().is_some_and(|r| {
@@ -483,33 +483,9 @@ fn desc_redo(e: &Entry, desc: &str) -> bool {
         })
 }
 
-impl Entry {
-    /// A pill do protótipo (`AIP`): (tipo, texto). `ok`, `bad`, `inc` ou vazio.
-    pub fn pill(&self) -> (&'static str, String) {
-        match self.status.as_str() {
-            "run" => ("", "⟳ revisando".into()),
-            "queue" => ("", "na fila".into()),
-            "skip" | "ignored" => ("", "pulado".into()),
-            _ if self.approved_sha.as_deref() == Some(self.sha.as_str()) => {
-                ("ok", "aprovado pela IA".into())
-            }
-            _ if self.wait_threads => ("", "esperando threads".into()),
-            _ if self.report.as_ref().is_some_and(|r| r.verdict == "changes") => {
-                ("bad", format!("pediu mudanças · {}", self.posted))
-            }
-            _ if self.posted > 0 => ("inc", format!("comentou · {}", self.posted)),
-            _ => ("inc", "revise você".into()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
-    pub day: String,
-    pub spent: f64,
-    pub following_at: u64,
-    pub following: Vec<String>,
     pub mrs: BTreeMap<String, Entry>,
 }
 
@@ -525,11 +501,6 @@ impl State {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
-    }
-    fn save(&self) {
-        let p = state_path();
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(p, serde_json::to_string(self).unwrap());
     }
 }
 
@@ -550,8 +521,6 @@ pub struct Facts<'a> {
     pub threads_open: bool,
 }
 
-/// Motivo que o gate dava quando a confiança contava; esses MRs passam no gate de novo.
-const LOW_CONFIDENCE: &str = "confiança baixa";
 pub const NO_DB: &str = "sem acesso ao banco para validar";
 
 /// O veredito do modelo só propõe: quem aprova é esta função.
@@ -722,44 +691,6 @@ fn posted_why(n: usize, res: &Result<(), String>, why: &str) -> String {
     }
 }
 
-/// MRs revisados antes de a IA comentar no "revise você": publica do relatório salvo, sem rever.
-fn backfill(st: &mut State, rows: &[Row]) {
-    let me = mrs::me().unwrap_or_default();
-    let me = me.as_str();
-    for r in rows {
-        let Some(e) = st.mrs.get_mut(&r.key()) else {
-            continue;
-        };
-        if e.commented || e.status != "done" || e.sha != r.sha {
-            continue;
-        }
-        e.commented = true;
-        let Some(rep) = &e.report else { continue };
-        let f = bar(rep);
-        if f.is_empty() || e.posted > 0 || e.approved_sha.as_deref() == Some(e.sha.as_str()) {
-            continue;
-        }
-        let base = format!("projects/{}/merge_requests/{}", mrs::enc(&r.path), r.iid);
-        let notes = mrs::read(&format!("{base}/notes?per_page=100"), true).unwrap_or_default();
-        let mine = |n: &Value| n["system"] != true && n["author"]["username"].as_str() == Some(me);
-        if me.is_empty() || notes.as_array().is_none_or(|v| v.iter().any(mine)) {
-            continue;
-        }
-        let opened = mrs::open(&r.path, r.iid);
-        let head = opened.as_ref().map_or("", |o| {
-            o.detail["diff_refs"]["head_sha"]
-                .as_str()
-                .unwrap_or_default()
-        });
-        if head != e.sha {
-            continue;
-        }
-        let (n, res) = post(r, &e.sha, &opened, &f);
-        e.posted = n;
-        e.why = posted_why(n, &res, &e.why);
-    }
-}
-
 fn gate(
     r: &Row,
     rep: &Report,
@@ -807,61 +738,16 @@ fn approve(r: &Row, e: &mut Entry, summary: &str) -> Option<String> {
         Ok(()) => {
             e.approved_sha = Some(r.sha.clone());
             e.wait_threads = false;
+            e.decision = "approve".into();
             e.why = summary.to_string();
             None
         }
         Err(err) => {
             e.why = format!("não consegui aprovar: {err}");
+            e.decision = "human".into();
             Some("não consegui aprovar".to_string())
         }
     }
-}
-
-/// MRs que esperavam resolverem as threads: quando resolvem (mesma sha), passa no gate de novo e aprova.
-fn recheck(st: &mut State, rows: &[Row], cfg: &Config) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let following = st.following.clone();
-    for r in rows {
-        let Some(e) = st.mrs.get_mut(&r.key()) else {
-            continue;
-        };
-        let legacy = e.status == "done" && e.why.starts_with(LOW_CONFIDENCE);
-        if !(e.wait_threads || legacy) || e.sha != r.sha {
-            continue;
-        }
-        let base = format!("projects/{}/merge_requests/{}", mrs::enc(&r.path), r.iid);
-        if e.wait_threads
-            && mrs::read(&base, false).map_or(true, |d| d["blocking_discussions_resolved"] == false)
-        {
-            continue;
-        }
-        let Some(rep) = e.report.clone() else {
-            continue;
-        };
-        let opened = mrs::open(&r.path, r.iid);
-        match gate(r, &rep, &opened, None, &following, cfg, false) {
-            Action::Approve => {
-                if let Some(n) = approve(r, e, &rep.summary) {
-                    out.push((r.key(), format!("{} !{} · {n}", r.proj(), r.iid)));
-                }
-            }
-            Action::Resolve if legacy => {
-                ask_threads(r, e, &rep.summary);
-                out.push((
-                    r.key(),
-                    format!("{} !{} · pedi para resolverem as threads", r.proj(), r.iid),
-                ));
-            }
-            Action::Resolve => {}
-            Action::Human(why) | Action::Comment(_, why) if legacy => e.why = why,
-            _ => {
-                e.wait_threads = false;
-                e.why = "o MR mudou enquanto esperava as threads".into();
-                out.push((r.key(), format!("{} !{} · revise você", r.proj(), r.iid)));
-            }
-        }
-    }
-    out
 }
 
 fn ask_threads(r: &Row, e: &mut Entry, summary: &str) {
@@ -873,13 +759,14 @@ fn ask_threads(r: &Row, e: &mut Entry, summary: &str) {
         &json!({"body": THREADS_NOTE}),
     );
     e.wait_threads = true;
+    e.decision = "threads".into();
     e.why = match res {
         Ok(_) => format!("{THREADS} · pedi no MR · {summary}"),
         Err(err) => format!("{THREADS} · o pedido não saiu ({err}) · {summary}"),
     };
 }
 
-fn following() -> Result<Vec<String>, String> {
+pub fn following() -> Result<Vec<String>, String> {
     let id = mrs::read("user", false)?["id"].as_u64().ok_or("sem id")?;
     let v = mrs::read(&format!("users/{id}/following?per_page=100"), true)?;
     Ok(v.as_array()
@@ -889,140 +776,24 @@ fn following() -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// "Pular": some da aba IA até o MR receber commit novo.
-pub fn ignore(key: &str, sha: &str) {
-    let mut st = State::load();
-    set(&mut st, key, sha, "ignored", "pulado por você");
-    st.save();
-}
-
-const FAILED: &str = "revisão falhou: ";
-
-fn set(st: &mut State, key: &str, sha: &str, status: &str, why: &str) {
-    let e = st.mrs.entry(key.to_string()).or_default();
-    if e.sha != sha {
-        *e = Entry {
-            approved_sha: e.approved_sha.take(),
-            last: e.last.take(),
-            ..Default::default()
-        };
-    }
-    e.sha = sha.into();
-    e.status = status.into();
-    e.why = why.into();
-}
-
-/// Atualiza o estado de todos e escolhe o próximo MR a revisar (já salvo como `run`).
-/// `force` roda mesmo com a fila pausada (o botão "Revisar agora"); `only` revisa só esse MR,
-/// mesmo já revisado, em draft ou com CI vermelho.
-pub type Notice = (String, String);
-
-pub fn next(rows: &[Row], force: bool, only: Option<&str>) -> (Option<(Row, Value)>, Vec<Notice>) {
-    let cfg = Config::load();
-    if !cfg.enabled && !force {
-        return (None, Vec::new());
-    }
-    let mut st = State::load();
-    let today = crate::vault::today();
-    if st.day != today {
-        st.day = today;
-        st.spent = 0.;
-    }
-    let now = crate::news::now();
-    if now.saturating_sub(st.following_at) > 3600
-        && let Ok(f) = following()
-    {
-        st.following = f;
-        st.following_at = now;
-    }
-    if cfg.auto_comment && only.is_none() {
-        backfill(&mut st, rows);
-    }
-    let notices = if only.is_none() {
-        recheck(&mut st, rows, &cfg)
-    } else {
-        Vec::new()
-    };
-    let mut pick = None;
-    for r in rows.iter().filter(|r| !r.sha.is_empty()) {
-        let key = r.key();
-        let forced = only == Some(key.as_str());
-        if only.is_some() && !forced {
-            continue;
-        }
-        if !forced
-            && st.mrs.get(&key).is_some_and(|e| {
-                e.sha == r.sha
-                    && (e.status == "done" && !desc_redo(e, &r.description)
-                        || e.status == "ignored"
-                        || e.why.starts_with(FAILED) && now.saturating_sub(e.at) < 3600)
-            })
-        {
-            continue;
-        }
-        if !forced && cfg.out_of_scope(&r.who, &r.path) {
-            set(
-                &mut st,
-                &key,
-                &r.sha,
-                "ignored",
-                "autor fora do escopo da revisão automática",
-            );
-            continue;
-        }
-        let base = format!("projects/{}/merge_requests/{}", mrs::enc(&r.path), r.iid);
-        let Ok(detail) = mrs::read(&base, false) else {
-            continue;
-        };
-        let (status, why) = if forced {
-            pick = Some((r.clone(), detail));
-            ("run", "revisando")
-        } else if detail["draft"] == true {
-            ("skip", "MR em draft")
-        } else {
-            match mrs::ci_of(&detail) {
-                crate::mr::Status::Fail => ("skip", "pipeline falhou"),
-                crate::mr::Status::Running => ("queue", "esperando o CI ficar verde"),
-                _ if st.spent >= cfg.daily_budget => ("queue", "teto do dia atingido"),
-                _ if pick.is_some() => ("queue", "na fila"),
-                _ => {
-                    pick = Some((r.clone(), detail));
-                    ("run", "revisando")
-                }
-            }
-        };
-        set(&mut st, &key, &r.sha, status, why);
-        if status == "run" {
-            st.mrs.get_mut(&key).unwrap().desc = hash(&r.description);
-        }
-    }
-    st.save();
-    (pick, notices)
-}
-
-/// Revisa o MR escolhido por `next`. Devolve (chave, texto) para notificar quando precisa de você
-/// e se a revisão chegou ao fim.
 /// O 👀 no MR enquanto a revisão roda: avisa o time (e as IAs dele) que alguém está revisando.
-struct Eyes(String);
-
-impl Drop for Eyes {
-    fn drop(&mut self) {
-        let _ = mrs::write("DELETE", &self.0, &json!({}));
-    }
-}
-
-fn eyes(base: &str) -> Option<Eyes> {
+/// Põe o 👀 e devolve o endpoint para tirá-lo (`uneyes`).
+pub fn eyes(base: &str) -> Option<String> {
     let v = mrs::write(
         "POST",
         &format!("{base}/award_emoji"),
         &json!({"name": "eyes"}),
     )
     .ok()?;
-    Some(Eyes(format!("{base}/award_emoji/{}", v["id"].as_u64()?)))
+    Some(format!("{base}/award_emoji/{}", v["id"].as_u64()?))
+}
+
+pub fn uneyes(endpoint: &str) {
+    let _ = mrs::write("DELETE", endpoint, &json!({}));
 }
 
 /// Espera (até 10 min) quem pôs 👀 nos últimos 15 min terminar, para deduplicar em cima do que publicar.
-fn wait_others(base: &str, me: &str) {
+pub fn wait_others(base: &str, me: &str) {
     for _ in 0..20 {
         let now = crate::news::now();
         let busy = mrs::read(&format!("{base}/award_emoji"), false)
@@ -1066,7 +837,7 @@ fn stale_approval(ai_sha: Option<&str>, sha: &str, approved: bool) -> bool {
 }
 
 /// Commit novo depois de uma revisão que aprovou ou pediu mudanças: revisa só o delta.
-fn since_of(last: Option<&(String, String)>, sha: &str) -> Option<String> {
+pub fn since_of(last: Option<&(String, String)>, sha: &str) -> Option<String> {
     last.filter(|(s, v)| s != sha && matches!(v.as_str(), "approve" | "changes"))
         .map(|(s, _)| s.clone())
 }
@@ -1081,82 +852,53 @@ fn mine_open(discussions: &Value, me: &str) -> bool {
     })
 }
 
-pub fn run(r: Row, detail: Value, full: bool) -> (Option<(String, String)>, bool) {
-    let cfg = Config::load();
-    let now = crate::news::now();
-    let st = State::load();
-    let key = r.key();
-    let prev = st.mrs.get(&key).cloned().unwrap_or_default();
-    let since = if full {
-        None
-    } else {
-        since_of(prev.last.as_ref(), &r.sha)
-    };
-    let from_changes = since.is_some() && prev.last.as_ref().is_some_and(|l| l.1 == "changes");
-    let base = format!("projects/{}/merge_requests/{}", mrs::enc(&r.path), r.iid);
-    let notes = mrs::read(&format!("{base}/notes?per_page=100"), true).unwrap_or_default();
-    let _eyes = eyes(&base);
-    let out = std::sync::Mutex::new(Err("o Claude parou sem devolver o relatório".to_string()));
-    mrs::review(
-        &r.path,
-        r.iid,
-        &r.title,
-        &r.target,
-        detail["description"].as_str().unwrap_or_default(),
-        &notes,
-        since,
-        |m| match m {
-            mrs::Run::Done(rep, c) => *out.lock().unwrap() = Ok((rep, c)),
-            mrs::Run::Failed(e) => *out.lock().unwrap() = Err(e),
-            _ => {}
-        },
-    );
-    let out = out.into_inner().unwrap();
-    if out.is_ok() {
-        wait_others(&base, &mrs::me().unwrap_or_default());
+/// Zera o que vale só para uma sha quando chega commit novo; a aprovação antiga e a base incremental ficam.
+pub fn reset(e: &mut Entry, sha: &str) {
+    if e.sha != sha {
+        *e = Entry {
+            approved_sha: e.approved_sha.take(),
+            last: e.last.take(),
+            ..Default::default()
+        };
+        e.sha = sha.into();
     }
-    let mut st = State::load();
-    let (mut rep, cost) = match out {
-        Ok(x) => x,
-        Err(e) => {
-            set(&mut st, &key, &r.sha, "skip", &format!("{FAILED}{e}"));
-            if let Some(e) = st.mrs.get_mut(&key) {
-                e.at = now;
-            }
-            st.save();
-            return (None, false);
-        }
-    };
-    st.spent += cost;
+}
+
+/// A revisão de `sha` terminou: aplica o gate e publica (aprovar, comentar ou pedir as threads). Devolve o aviso.
+pub fn conclude(
+    r: &Row,
+    e: &mut Entry,
+    mut rep: Report,
+    incremental: bool,
+    following: &[String],
+    cfg: &Config,
+) -> String {
+    let from_changes = incremental && e.last.as_ref().is_some_and(|l| l.1 == "changes");
+    let base = format!("projects/{}/merge_requests/{}", mrs::enc(&r.path), r.iid);
+    let me = mrs::me().unwrap_or_default();
+    wait_others(&base, &me);
     let opened = mrs::open(&r.path, r.iid);
     let raw: Vec<(String, String)> = opened
         .as_ref()
         .map(|o| o.raw.iter().map(|x| (x.0.clone(), x.2.clone())).collect())
         .unwrap_or_default();
     mrs::mark_outside(&mut rep.findings, &raw);
+    let prev = e.approved_sha.clone();
     // aprovação da IA numa sha antiga continua valendo no GitLab: só se mantém se a nova revisão aprovaria
     let stale = stale_approval(
-        prev.approved_sha.as_deref(),
+        prev.as_deref(),
         &r.sha,
         opened
             .as_ref()
             .is_ok_and(|o| o.approvals["user_has_approved"] == true),
     );
-    let action = gate(
-        &r,
-        &rep,
-        &opened,
-        prev.approved_sha.as_deref(),
-        &st.following,
-        &cfg,
-        stale,
-    );
+    let action = gate(r, &rep, &opened, prev.as_deref(), following, cfg, stale);
     // o delta passou, mas a revisão anterior pediu mudanças: só aprova com os meus comentários resolvidos
     let action = if action == Action::Approve
         && from_changes
         && mine_open(
             &mrs::read(&format!("{base}/discussions?per_page=100"), true).unwrap_or_default(),
-            &mrs::me().unwrap_or_default(),
+            &me,
         ) {
         Action::Human(
             "o que mudou está ok, mas os meus comentários anteriores seguem abertos".into(),
@@ -1164,8 +906,8 @@ pub fn run(r: Row, detail: Value, full: bool) -> (Option<(String, String)>, bool
     } else {
         action
     };
-    set(&mut st, &key, &r.sha, "done", "");
-    let e = st.mrs.get_mut(&key).unwrap();
+    reset(e, &r.sha);
+    e.status = "done".into();
     e.last = Some((r.sha.clone(), rep.verdict.clone()));
     let revoked = if stale && action != Action::Approve {
         let res = mrs::write("POST", &format!("{base}/unapprove"), &json!({}));
@@ -1179,14 +921,17 @@ pub fn run(r: Row, detail: Value, full: bool) -> (Option<(String, String)>, bool
     let notice = match action {
         Action::Approve if stale => {
             e.approved_sha = Some(r.sha.clone());
-            e.wait_threads = false;
+            e.decision = "approve".into();
             e.why = rep.summary.clone();
-            None
+            "aprovou".to_string()
         }
-        Action::Approve => approve(&r, e, &rep.summary),
+        Action::Approve => match approve(r, e, &rep.summary) {
+            None => "aprovou".into(),
+            Some(n) => n,
+        },
         Action::Resolve => {
-            ask_threads(&r, e, &rep.summary);
-            Some("pronto para aprovar, pedi para resolverem as threads".into())
+            ask_threads(r, e, &rep.summary);
+            "pronto para aprovar, pedi para resolverem as threads".into()
         }
         Action::Comment(f, why) => {
             let seen =
@@ -1202,20 +947,23 @@ pub fn run(r: Row, detail: Value, full: bool) -> (Option<(String, String)>, bool
             let f: Vec<Finding> = f.into_iter().filter(|x| dup(x, &seen).is_none()).collect();
             if f.is_empty() {
                 e.why = why;
-                Some("revise você · o que achei já foi comentado".into())
+                e.decision = "human".into();
+                "revise você · o que achei já foi comentado".into()
             } else {
-                let (n, res) = post(&r, &r.sha, &opened, &f);
+                let (n, res) = post(r, &r.sha, &opened, &f);
                 e.posted = n;
                 e.why = posted_why(n, &res, &why);
-                let head = if rep.verdict == "changes" {
+                let changes = rep.verdict == "changes" && res.is_ok();
+                e.decision = if changes { "changes" } else { "human" }.into();
+                let head = if changes {
                     "pediu mudanças"
                 } else {
                     "revise você"
                 };
-                Some(match &res {
+                match &res {
                     Ok(()) => format!("{head} · {}", e.why.split(" · ").next().unwrap_or_default()),
                     Err(_) => format!("{head} · comentários não saíram"),
-                })
+                }
             }
         }
         Action::Human(why) => {
@@ -1227,29 +975,46 @@ pub fn run(r: Row, detail: Value, full: bool) -> (Option<(String, String)>, bool
                 "revise você".into()
             };
             e.why = why;
-            Some(short)
+            e.decision = "human".into();
+            short
         }
     };
     let notice = match revoked {
-        Some(Ok(_)) => Some(format!(
-            "tirei minha aprovação · {}",
-            notice.unwrap_or_default()
-        )),
+        Some(Ok(_)) => format!("tirei minha aprovação · {notice}"),
         Some(Err(err)) => {
             e.why = format!("não consegui tirar a aprovação ({err}) · {}", e.why);
-            Some("não consegui tirar a aprovação".into())
+            e.decision = "human".into();
+            "não consegui tirar a aprovação".into()
         }
         None => notice,
     };
     e.report = Some(rep);
     e.commented = true;
-    e.cost = cost;
-    e.at = now;
-    st.save();
-    (
-        notice.map(|n| (key, format!("{} !{} · {n}", r.proj(), r.iid))),
-        true,
-    )
+    e.at = crate::news::now();
+    notice
+}
+
+/// Esperando resolverem as threads: quando resolvem (mesma sha), passa no gate de novo e aprova.
+pub fn recheck(r: &Row, e: &mut Entry, following: &[String], cfg: &Config) -> Option<String> {
+    if !e.wait_threads || e.sha != r.sha {
+        return None;
+    }
+    let base = format!("projects/{}/merge_requests/{}", mrs::enc(&r.path), r.iid);
+    if mrs::read(&base, false).map_or(true, |d| d["blocking_discussions_resolved"] == false) {
+        return None;
+    }
+    let rep = e.report.clone()?;
+    let opened = mrs::open(&r.path, r.iid);
+    match gate(r, &rep, &opened, None, following, cfg, false) {
+        Action::Approve => Some(approve(r, e, &rep.summary).unwrap_or_else(|| "aprovou".into())),
+        Action::Resolve => None,
+        _ => {
+            e.wait_threads = false;
+            e.decision = "human".into();
+            e.why = "o MR mudou enquanto esperava as threads".into();
+            Some("revise você · o MR mudou enquanto esperava as threads".into())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1620,42 +1385,28 @@ mod gate_tests {
     }
 
     #[test]
-    fn pill_da_aba() {
-        let e = |status: &str, verdict: &str, appr: Option<&str>| Entry {
-            sha: "s".into(),
-            status: status.into(),
-            report: Some(Report {
-                verdict: verdict.into(),
-                ..Default::default()
-            }),
-            approved_sha: appr.map(String::from),
+    fn entrada_zera_com_sha_nova_mas_guarda_o_approve() {
+        let mut e = Entry {
+            sha: "s1".into(),
+            status: "done".into(),
+            approved_sha: Some("s1".into()),
             posted: 2,
+            decision: "approve".into(),
             ..Default::default()
         };
-        assert_eq!(e("done", "approve", Some("s")).pill().1, "aprovado pela IA");
-        assert_eq!(e("done", "needs_human", None).pill().1, "comentou · 2");
-        let quiet = Entry {
-            posted: 0,
-            ..e("done", "approve", Some("old"))
-        };
-        assert_eq!(quiet.pill().1, "revise você");
-        assert_eq!(e("done", "changes", None).pill().1, "pediu mudanças · 2");
-        assert_eq!(e("queue", "", None).pill().1, "na fila");
-    }
-
-    #[test]
-    fn entrada_zera_com_sha_nova_mas_guarda_o_approve() {
-        let mut st = State::default();
-        set(&mut st, "k", "s1", "done", "ok");
-        st.mrs.get_mut("k").unwrap().approved_sha = Some("s1".into());
-        st.mrs.get_mut("k").unwrap().posted = 2;
-        set(&mut st, "k", "s2", "queue", "na fila");
-        let e = &st.mrs["k"];
+        reset(&mut e, "s1");
+        assert_eq!(e.posted, 2, "mesma sha: nada muda");
+        reset(&mut e, "s2");
         assert_eq!(
-            (e.posted, e.approved_sha.as_deref(), e.status.as_str()),
-            (0, Some("s1"), "queue")
+            (
+                e.posted,
+                e.approved_sha.as_deref(),
+                e.status.as_str(),
+                e.decision.as_str()
+            ),
+            (0, Some("s1"), "", "")
         );
-        let round: State = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
-        assert_eq!(round.mrs["k"].sha, "s2");
+        let round: Entry = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(round.sha, "s2");
     }
 }

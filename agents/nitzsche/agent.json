@@ -1,0 +1,48 @@
+{
+  "name": "nitzsche",
+  "title": "Nitzsche",
+  "role": "Revisor dos MRs dos outros · só leitura",
+  "color": "#ff79c6",
+  "isolation": "user",
+  "tools": ["Read", "Grep", "Glob", "Bash", "Skill", "Agent"],
+  "allow": [
+    "Read", "Grep", "Glob", "Skill", "Agent",
+    "Bash(git diff:*)", "Bash(git log:*)", "Bash(git blame:*)", "Bash(git show:*)",
+    "mcp__dbx__dbx_execute_query", "mcp__dbx__dbx_describe_table", "mcp__dbx__dbx_list_tables",
+    "mcp__dbx__dbx_list_databases", "mcp__dbx__dbx_get_schema_context",
+    "mcp__claude_ai_Base_Conhecimento__search_documents",
+    "mcp__claude_ai_Base_Conhecimento__ask_knowledge_base",
+    "mcp__claude_ai_Base_Conhecimento__list_squads",
+    "mcp__claude_ai_Base_Conhecimento__list_processes",
+    "mcp__claude_ai_Base_Conhecimento__list_repos",
+    "mcp__claude_ai_Base_Conhecimento__get_bolt_ticket",
+    "mcp__claude_ai_Base_Conhecimento__list_bolt_mrs",
+    "mcp__claude_ai_Base_Conhecimento__list_bolt_tickets"
+  ],
+  "allow_by_file": {},
+  "deny": [
+    "Edit", "Write", "NotebookEdit",
+    "Bash(git push:*)", "Bash(git commit:*)", "Bash(git add:*)", "Bash(git checkout:*)", "Bash(git reset:*)",
+    "Bash(git rebase:*)", "Bash(git fetch:*)", "Bash(git pull:*)", "Bash(git remote:*)", "Bash(git config:*)",
+    "Bash(glab:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)", "Bash(scp:*)",
+    "Bash(kubectl:*)", "Bash(gcloud:*)", "Bash(terraform:*)", "Bash(helm:*)", "Bash(docker:*)",
+    "mcp__claude_ai_Base_Conhecimento__answer_bolt_questions",
+    "mcp__claude_ai_Base_Conhecimento__add_bolt_note",
+    "mcp__claude_ai_Base_Conhecimento__conclude_bolt_ticket",
+    "mcp__claude_ai_Base_Conhecimento__rerun_bolt",
+    "Read(~/.ssh/**)", "Read(~/.config/glab-cli/**)", "Read(~/.claude.json)", "Read(~/.config/gcloud/**)"
+  ],
+  "add_dirs": ["$REPOS"],
+  "mcp": ["dbx"],
+  "mcp_strict": false,
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "mcp__dbx__.*", "hooks": [{ "type": "command", "command": "$MAESTRO sql-guard" }] }
+    ]
+  },
+  "output": "schema",
+  "schema": null,
+  "system": [],
+  "budget_usd": 4.0,
+  "max_failures": 3
+}

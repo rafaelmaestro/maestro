@@ -832,6 +832,9 @@ pub fn merge_blocker(detail: &Value) -> Option<&'static str> {
 
 /// A worktree persistente do MR (`~/.cache/maestro/wt/<path>/<iid>`), no sha da cabeça.
 pub fn worktree(path: &str, iid: u64, target: &str) -> Result<PathBuf, String> {
+    // a gaveta e vários Nitzsche fazem fetch no mesmo clone: um por vez
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let git = |dir: &Path, args: &[&str]| -> Result<String, String> {
         let o = Command::new("git")
             .arg("-C")
