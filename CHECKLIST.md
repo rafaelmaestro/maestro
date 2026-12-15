@@ -537,4 +537,4 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] Campo `description` no bloco; Maestro faz o PUT antes de responder/resolver threads
 - [x] Prompt explica quando usar
 - [x] e2e cobre o PUT antes da resposta (e deixa de esperar `--resume`)
-- [ ] PR com CI verde
+- [x] PR com CI verde (#102)
