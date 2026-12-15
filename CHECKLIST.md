@@ -545,3 +545,10 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] README
 - [x] canais-knowledge-book-tech no config local
 - [x] PR com CI verde (#103)
+## Mergeável: não travar em comando, hook ou ambiente
+
+- [x] Comandos de leitura e git comuns liberados (sed, find, git grep/reset/rm…)
+- [x] Prompt: um comando por chamada; hook por ambiente → valida e `--no-verify`; nunca `ask` por isso
+- [x] Commits dos agentes sem `Co-Authored-By` (settings + prompt)
+- [x] Testado com claude real: hook sem `DATABASE_URL` → commit com `--no-verify`, sem atribuição
+- [x] PR com CI verde (#104)

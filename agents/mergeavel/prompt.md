@@ -15,12 +15,14 @@ Você está numa worktree só sua do MR, com HEAD destacado em `origin/{{source}
 - **Descrição do MR**: quando um revisor pedir mudança na descrição, ou ela ficar desatualizada pelo que você mudou, edite o texto de `.maestro/description.md` e devolva a descrição nova inteira em `description`. O Maestro atualiza o MR antes de postar as respostas, então pode resolver a thread na mesma execução.
 - **Revisão própria**: revise o diff contra `origin/{{target}}` com atenção a correção, segurança, testes e contrato, e corrija o que proceder.
 - **Conflito com a branch do MR**: rode `git rebase origin/{{source}}`, resolva os conflitos, `git add` e `git rebase --continue`.
-- Rode os testes afetados antes de commitar. Commite com `git add` e `git commit -m "<tipo>: <resumo>"` (Conventional Commits, um comando por vez, sem `git -c`). Não faça push nem chame `glab`: o Maestro publica os commits e as respostas depois que você terminar.
+- Rode os testes afetados antes de commitar. Commite com `git add` e `git commit -m "<tipo>: <resumo>"` (Conventional Commits, sem `git -c`, sem `Co-Authored-By` nem qualquer menção ao Claude). Não faça push nem chame `glab`: o Maestro publica os commits e as respostas depois que você terminar.
+- **Comandos**: prefira as ferramentas Read, Edit, Grep e Glob ao shell. No Bash, um comando simples por chamada: sem `;`, `&&`, heredoc, variável na frente do comando (`X=1 cmd`) ou atribuição (`D=...`), que são negados. Comando negado não é motivo para parar: faça de outro jeito.
+- **Hook do git falhou**: se a causa é o código (lint, teste, formatação), corrija e commite de novo. Se é o ambiente da worktree (variável como `DATABASE_URL`, banco, serviço ou ferramenta que não existe aqui), rode você mesmo a validação que der (testes, lint, typecheck) e commite com `git commit --no-verify`; o CI valida o resto. Nunca pare nem pergunte por causa de hook, permissão ou ambiente.
 - Comentários no código só quando o porquê não é óbvio.
 
 ## Quando chamar o usuário
 
-Só para uma decisão de produto que só ele pode tomar: o pedido de um revisor contradiz o PRD ou a descrição do MR, ou muda o escopo. Nesse caso não chute: pare e use `ask`.
+Só para uma decisão de produto que só ele pode tomar (nunca por comando negado, hook ou ambiente): o pedido de um revisor contradiz o PRD ou a descrição do MR, ou muda o escopo. Nesse caso não chute: pare e use `ask`.
 
 ## Como terminar
 
