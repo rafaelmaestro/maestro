@@ -267,8 +267,40 @@ pub fn word(i: &Inst, pose: Pose, running: bool) -> String {
         Pose::Ready if e.decision == "approve" => "aprovou".into(),
         Pose::Ready => "você revisou".into(),
         Pose::Sleep if e.skip_sha == e.sha && !e.sha.is_empty() => "pulado".into(),
+        // a revisão ainda não rodou porque o MR não deixa: diz o porquê, não "espera o autor"
+        Pose::Sleep if waiting(i).is_some() => waiting(i).unwrap_or_default().into(),
         Pose::Sleep if e.posted > 0 => format!("comentou · {}", e.posted),
         Pose::Sleep => "espera o autor".into(),
+    }
+}
+
+fn waiting(i: &Inst) -> Option<&'static str> {
+    let x = i
+        .items
+        .iter()
+        .find(|x| x.id.starts_with("review:") && x.owner == Owner::Others)?;
+    Some(match x.detail.as_str() {
+        "MR em draft" => "em draft",
+        "pipeline falhou" => "CI vermelho",
+        _ => "espera o CI",
+    })
+}
+
+/// A revisão terminou e não pede nada de ninguém: some da lista, contada em "Sem nada a fazer".
+pub fn done(i: &Inst) -> Option<&'static str> {
+    if i.needs_user() {
+        return None;
+    }
+    let e = entry(&i.memo);
+    let sha = i.info.data["sha"].as_str().unwrap_or_default();
+    if !sha.is_empty() && e.skip_sha == sha {
+        Some("pulado")
+    } else if i.ready() && e.decision == "approve" {
+        Some("aprovado")
+    } else if i.ready() {
+        Some("você revisou")
+    } else {
+        None
     }
 }
 
@@ -608,7 +640,11 @@ mod tests {
             .collect()
     }
 
-    fn done(sha: &str, decision: &str) -> Entry {
+    fn done_entry_changes() -> Entry {
+        rev("s1", "changes")
+    }
+
+    fn rev(sha: &str, decision: &str) -> Entry {
         Entry {
             sha: sha.into(),
             status: "done".into(),
@@ -650,7 +686,7 @@ mod tests {
 
     #[test]
     fn commit_new_reopens_and_reviews_only_the_delta() {
-        let e = done("s1", "approve");
+        let e = rev("s1", "approve");
         assert!(
             items_of(&e, &r("s1"), &Now::default())
                 .iter()
@@ -679,7 +715,7 @@ mod tests {
 
     #[test]
     fn desc_changed_with_failed_check_reopens() {
-        let mut e = done("s1", "human");
+        let mut e = rev("s1", "human");
         e.report = Some(Report {
             checks: vec![Check {
                 dimension: "desc".into(),
@@ -696,14 +732,14 @@ mod tests {
 
     #[test]
     fn skip_holds_until_next_commit_and_force_runs_anyway() {
-        let mut e = done("s1", "human");
+        let mut e = rev("s1", "human");
         e.skip_sha = "s1".into();
         let v = items_of(&e, &r("s1"), &Now::default());
         assert!(!v.iter().any(Item::open_for_agent) && !v.iter().any(|i| i.owner == Owner::User));
         assert!(items_of(&e, &r("s2"), &Now::default())[0].open_for_agent());
         let e = Entry {
             force_sha: "s3".into(),
-            ..done("s1", "approve")
+            ..rev("s1", "approve")
         };
         let draft = Now {
             draft: true,
@@ -716,7 +752,7 @@ mod tests {
     #[test]
     fn decision_per_action() {
         let one = |d: &str, now: &Now| {
-            let v = items_of(&done("s1", d), &r("s1"), now);
+            let v = items_of(&rev("s1", d), &r("s1"), now);
             ids(&v).pop().unwrap()
         };
         let n = Now::default();
@@ -748,12 +784,22 @@ mod tests {
                 data: json!({"path": "g/p", "iid": 7, "sha": "s1"}),
                 ..Instance::default()
             },
-            memo: serde_json::to_value(done("s1", "approve")).unwrap(),
+            memo: serde_json::to_value(rev("s1", "approve")).unwrap(),
             ..Inst::default()
         };
         assert_eq!(word(&i, Pose::Ready, false), "aprovou");
         assert_eq!(word(&i, Pose::Work, true), "revisando");
         assert_eq!(word(&i, Pose::Work, false), "na fila");
+        let mut ci = i.clone();
+        ci.items = items_of(
+            &entry(&ci.memo),
+            &r("s9"),
+            &Now {
+                ci: Some(Ci::Running),
+                ..Now::default()
+            },
+        );
+        assert_eq!(word(&ci, Pose::Sleep, false), "espera o CI");
         assert!(!k.forced(&i));
         k.act("Revisar agora", &mut i).unwrap();
         assert!(crate::agents::should_run(&i.items, None));
@@ -763,6 +809,13 @@ mod tests {
         assert!(!crate::agents::should_run(&i.items, None));
         assert_eq!(entry(&i.memo).skip_sha, "s1");
         assert_eq!(word(&i, Pose::Sleep, false), "pulado");
+        assert_eq!(done(&i), Some("pulado"));
+        i.memo = serde_json::to_value(rev("s1", "approve")).unwrap();
+        i.items = items_of(&entry(&i.memo), &row(&i.info), &Now::default());
+        assert_eq!(done(&i), Some("aprovado"));
+        i.memo = serde_json::to_value(done_entry_changes()).unwrap();
+        i.items = items_of(&entry(&i.memo), &row(&i.info), &Now::default());
+        assert_eq!(done(&i), None, "espera o autor: segue na lista");
     }
 
     #[test]

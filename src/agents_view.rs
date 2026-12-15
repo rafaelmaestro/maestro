@@ -44,6 +44,15 @@ pub fn image_of(bytes: &'static [u8]) -> Arc<Image> {
         .clone()
 }
 
+/// O título sem o "Draft:" do GitLab; o draft vira etiqueta.
+fn title_of(t: &str) -> (bool, &str) {
+    let l = t.trim_start();
+    match l.get(..6) {
+        Some(p) if p.eq_ignore_ascii_case("draft:") => (true, l[6..].trim_start()),
+        _ => (false, t),
+    }
+}
+
 pub fn money(v: f64) -> String {
     format!("US$ {v:.2}").replace('.', ",")
 }
@@ -83,6 +92,8 @@ pub struct AgentsView {
     sel: Option<String>,
     seen: HashSet<String>,
     hist: bool,
+    /// "Sem nada a fazer" aberto (pulados, aprovados, você revisou)
+    quiet: bool,
     /// a revisão automática ligada (`enabled` do `ai-review.json`): "Pausar o Nitzsche"
     nz_on: bool,
     answer: Entity<TextField>,
@@ -130,6 +141,7 @@ impl AgentsView {
             sel: None,
             seen: HashSet::new(),
             hist: false,
+            quiet: false,
             nz_on: crate::ai_review::Config::load().enabled,
             answer,
             herdr,
@@ -576,7 +588,8 @@ impl AgentsView {
     }
 
     /// A barra do topo: o Nitzsche ligado (quantos revisando, gasto do dia) ou pausado, e o botão.
-    fn nitzsche_bar(&self, cx: &mut Context<Self>) -> Div {
+    /// O cabeçalho de "MRs dos outros": o Nitzsche, o que ele está fazendo e o Pausar.
+    fn nitzsche_head(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme.clone();
         let on = self.nz_on;
         let revising = self
@@ -590,34 +603,29 @@ impl AgentsView {
             .then(|| self.snap.spent_by.get("nitzsche").copied())
             .flatten()
             .unwrap_or_default();
-        let p = if on { Pose::Work } else { Pose::Sleep };
-        let pink = self
-            .kinds
-            .iter()
-            .find(|k| k.def().name == "nitzsche")
-            .and_then(|k| u32::from_str_radix(k.def().color.trim_start_matches('#'), 16).ok())
-            .map_or(t.accent, |c| rgb(c).into());
         div()
+            .mt(px(18.))
             .flex()
             .items_center()
             .gap(px(10.))
-            .px(px(14.))
-            .py(px(10.))
-            .mb(px(8.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(if on { t.line } else { t.orange })
-            .text_size(px(13.))
-            .child(portrait(&t, crate::nitzsche::portrait(p), p, 22.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(pink).child("Nitzsche"))
-            .child(div().flex_1().min_w_0().truncate().text_color(t.muted).child(if on {
-                format!(
-                    "Revisa sozinho os MRs de Para revisar e do grupo · {revising} revisando · hoje {}",
-                    money(spent)
-                )
-            } else {
-                "Pausado: nenhum MR de Para revisar ou do grupo é revisado sozinho. A memória de cada um fica.".into()
-            }))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("MRs dos outros"))
+            .child(div().text_size(px(12.)).text_color(self.color_of("nitzsche")).child("Nitzsche"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(if on { t.muted } else { t.orange })
+                    .child(if on {
+                        format!(
+                            "revisa sozinho Para revisar e o grupo · {revising} revisando · hoje {}",
+                            money(spent)
+                        )
+                    } else {
+                        "pausado: nenhum MR é revisado sozinho, a memória fica".into()
+                    }),
+            )
             .child(
                 button(
                     &t,
@@ -626,6 +634,93 @@ impl AgentsView {
                     !on,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_nitzsche(cx))),
+            )
+    }
+
+    fn color_of(&self, agent: &str) -> Hsla {
+        self.kinds
+            .iter()
+            .find(|k| k.def().name == agent)
+            .and_then(|k| u32::from_str_radix(k.def().color.trim_start_matches('#'), 16).ok())
+            .map_or(self.theme.accent, |c| rgb(c).into())
+    }
+
+    /// Uma linha da lista compacta do Nitzsche.
+    fn nz_row(&self, k: &str, i: &Inst, dim: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = self.theme.clone();
+        let on = self.current().as_deref() == Some(k);
+        let p = self.pose(k, i);
+        let word = self.word(k, i);
+        let (draft, title) = title_of(&i.info.title);
+        let key = k.to_string();
+        div()
+            .id(SharedString::from(format!("ag-z-{k}")))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .bg(if on { rgb(0x353748).into() } else { t.raise })
+            .border_1()
+            .border_color(if on {
+                t.accent
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .when(dim, |d| d.opacity(0.6))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.select(&key, cx)))
+            .child(portrait(&t, self.bytes(i, p), p, 28.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(draft, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(t.line)
+                                .text_size(px(11.))
+                                .text_color(t.muted)
+                                .child("draft"),
+                        )
+                    })
+                    .child(div().min_w_0().truncate().child(title.to_string())),
+            )
+            .child(
+                div()
+                    .w(px(240.))
+                    .flex_none()
+                    .truncate()
+                    .font_family(t.mono.clone())
+                    .text_size(px(12.))
+                    .text_color(t.muted)
+                    .child(format!("{} · {}", i.info.reference, i.info.branch)),
+            )
+            .child(
+                div()
+                    .w(px(130.))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .text_size(px(12.5))
+                    .text_color(if dim || word == "pausado" || i.paused {
+                        t.muted
+                    } else {
+                        pose_color(&t, p)
+                    })
+                    .child(if i.paused {
+                        "pausado por você".to_string()
+                    } else {
+                        word
+                    }),
             )
     }
 
@@ -767,7 +862,14 @@ impl AgentsView {
         self.sel
             .clone()
             .filter(|k| self.snap.insts.contains_key(k))
-            .or_else(|| self.ordered().first().map(|(k, _)| k.clone()))
+            .or_else(|| {
+                // o primeiro que aparece na tela, não um recolhido em "Sem nada a fazer"
+                let v = self.ordered();
+                v.iter()
+                    .find(|(_, i)| crate::nitzsche::done(i).is_none())
+                    .or(v.first())
+                    .map(|(k, _)| k.clone())
+            })
     }
 
     /// Precisa de você primeiro; o resto na ordem do estado.
@@ -928,7 +1030,7 @@ impl AgentsView {
                                         div()
                                             .text_size(px(16.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(i.info.title.clone()),
+                                            .child(title_of(&i.info.title).1.to_string()),
                                     )
                                     .child(
                                         div()
@@ -1147,7 +1249,7 @@ impl Render for AgentsView {
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(i.info.title.clone()),
+                                        .child(title_of(&i.info.title).1.to_string()),
                                 )
                                 .child({
                                     let (n, c) = self.name_of(i);
@@ -1209,7 +1311,7 @@ impl Render for AgentsView {
                         .text_center()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(i.info.title.clone()),
+                        .child(title_of(&i.info.title).1.to_string()),
                 )
                 .child({
                     let (n, c) = self.name_of(i);
@@ -1233,7 +1335,83 @@ impl Render for AgentsView {
                 )
         };
         let rows: Vec<_> = needs.iter().map(|(k, i)| row(k, i, cx)).collect();
-        let tiles: Vec<_> = others.iter().map(|(k, i)| tile(k, i, cx)).collect();
+        let tiles: Vec<_> = others
+            .iter()
+            .filter(|(_, i)| i.agent != "nitzsche")
+            .map(|(k, i)| tile(k, i, cx))
+            .collect();
+        let nz: Vec<_> = others
+            .iter()
+            .filter(|(_, i)| i.agent == "nitzsche")
+            .collect();
+        let live: Vec<_> = nz
+            .iter()
+            .filter(|(_, i)| crate::nitzsche::done(i).is_none())
+            .map(|(k, i)| self.nz_row(k, i, false, cx))
+            .collect();
+        let quiet: Vec<_> = nz
+            .iter()
+            .filter_map(|(k, i)| crate::nitzsche::done(i).map(|d| (k, i, d)))
+            .collect();
+        let quiet_txt = ["pulado", "aprovado", "você revisou"]
+            .iter()
+            .filter_map(|w| {
+                let n = quiet.iter().filter(|q| q.2 == *w).count();
+                (n > 0).then(|| match (n, *w) {
+                    (1, w) | (_, w @ "você revisou") => format!("{n} {w}"),
+                    (n, w) => format!("{n} {w}s"),
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let quiet_rows: Vec<_> = if self.quiet {
+            quiet
+                .iter()
+                .map(|(k, i, _)| self.nz_row(k, i, true, cx))
+                .collect()
+        } else {
+            vec![]
+        };
+        let count = |a: &str| self.snap.insts.values().filter(|i| i.agent == a).count();
+        let (n_mine, n_nz) = (count("mergeavel"), count("nitzsche"));
+        let summary = div()
+            .mb(px(10.))
+            .flex()
+            .items_baseline()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if needs.is_empty() { t.ok } else { t.orange })
+                    .child(match needs.len() {
+                        0 => "✓ Nada precisa de você agora".to_string(),
+                        1 => "1 precisa de você".to_string(),
+                        n => format!("{n} precisam de você"),
+                    }),
+            )
+            .child(div().text_size(px(13.)).text_color(t.muted).child({
+                let pl = |n: usize| if n == 1 { "" } else { "s" };
+                let mut parts = vec![];
+                if n_mine > 0 {
+                    parts.push(format!(
+                        "Mergeável cuida de {n_mine} MR{} seu{}",
+                        pl(n_mine),
+                        pl(n_mine)
+                    ));
+                }
+                if n_nz > 0 {
+                    parts.push(format!(
+                        "Nitzsche acompanha {n_nz} MR{} dos outros",
+                        pl(n_nz)
+                    ));
+                }
+                if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!("· {}", parts.join(" · "))
+                }
+            }));
         let detail = cur
             .clone()
             .and_then(|k| self.snap.insts.get(&k).cloned().map(|i| (k, i)))
@@ -1280,7 +1458,7 @@ impl Render for AgentsView {
                                 ),
                         )
                     })
-                    .child(self.nitzsche_bar(cx))
+                    .child(summary)
                     .when(list.is_empty(), |d| {
                         d.child(div().text_color(t.muted).child(
                             "Nenhum MR seu aberto nem para revisar agora. Quando aparecer um, o Mergeável (seus) ou o Nitzsche (dos outros) começa na próxima volta (até 60 s).",
@@ -1294,13 +1472,69 @@ impl Render for AgentsView {
                         d.child(
                             div()
                                 .mt(px(if needs.is_empty() { 0. } else { 18. }))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.muted)
-                                .child("Cuidando sozinho"),
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child("Seus MRs"))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(self.color_of("mergeavel"))
+                                        .child("Mergeável"),
+                                ),
                         )
                         .child(div().flex().flex_wrap().gap(px(10.)).children(tiles))
+                    })
+                    .child(self.nitzsche_head(cx))
+                    .map(|d| {
+                        if live.is_empty() {
+                            d.child(
+                                div()
+                                    .px(px(12.))
+                                    .text_color(t.muted)
+                                    .child("Nenhuma revisão em andamento."),
+                            )
+                        } else {
+                            d.children(live)
+                        }
+                    })
+                    .when(!quiet.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(4.))
+                                .flex()
+                                .gap(px(10.))
+                                .text_size(px(13.))
+                                .text_color(t.muted)
+                                .child(format!("Sem nada a fazer: {quiet_txt}"))
+                                .child(
+                                    div()
+                                        .id("ag-quiet")
+                                        .text_color(t.accent)
+                                        .cursor_pointer()
+                                        .hover(|d| d.text_color(t.fg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.quiet = !this.quiet;
+                                            cx.notify();
+                                        }))
+                                        .child(if self.quiet { "esconder" } else { "mostrar" }),
+                                ),
+                        )
+                        .children(quiet_rows)
                     }),
             )
             .children(detail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn title_without_draft() {
+        assert_eq!(super::title_of("Draft: feat: x"), (true, "feat: x"));
+        assert_eq!(super::title_of("draft:fix"), (true, "fix"));
+        assert_eq!(super::title_of("feat: drafts"), (false, "feat: drafts"));
+        assert_eq!(super::title_of("é"), (false, "é"));
     }
 }
