@@ -18,6 +18,8 @@ pub struct Note {
     pub kind: Kind,
     pub branch: String,
     pub text: String,
+    /// o retrato de um agente no lugar do bicho
+    pub portrait: Option<std::sync::Arc<Image>>,
 }
 
 /// As poses do protótipo, as mesmas de `claude-mascot/overlay/poses.py`.
@@ -103,7 +105,16 @@ pub fn view(
     );
     let body = div()
         .relative()
-        .child(sprite(pose, 5.))
+        .child(match &n.portrait {
+            Some(p) => div()
+                .size(px(72.))
+                .rounded_full()
+                .border_2()
+                .border_color(if ask { t.orange } else { t.ok })
+                .overflow_hidden()
+                .child(img(p.clone()).size(px(72.))),
+            None => sprite(pose, 5.),
+        })
         .child(
             div()
                 .absolute()

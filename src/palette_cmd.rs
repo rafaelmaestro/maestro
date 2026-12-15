@@ -67,6 +67,8 @@ pub enum Cmd {
     TunnelsOff,
     /// Alt+8: o board de PRCs
     Prc,
+    /// o modo Agentes, opcionalmente já no detalhe de uma instância
+    Agents(Option<String>),
     PrcRefresh,
     /// "+" / Alt+T: a lista de repos para a aba nova
     RepoMenu,
@@ -197,6 +199,7 @@ pub fn commands() -> Vec<Item> {
         c("Banco: ligar todos", "", Some(TunnelsOn)),
         c("Banco: desligar todos", "", Some(TunnelsOff)),
         c("Ir para: PRCs", "Alt+8", Some(Prc)),
+        c("Ir para: Agentes", "Alt+9", Some(Agents(None))),
         c("PRCs: atualizar", "r", Some(PrcRefresh)),
         c("Ajuda: Atalhos e decisões de UX", "?", Some(Help)),
         c("Terminal: Rodar tarefa…", "", Some(TaskMenu)),

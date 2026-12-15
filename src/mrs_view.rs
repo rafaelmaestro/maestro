@@ -140,6 +140,8 @@ pub struct MrsView {
     ai_busy: bool,
     ai: crate::ai_review::State,
     ai_cfg: crate::ai_review::Config,
+    /// a pose do Mergeável de cada MR seu (lista "Meus")
+    poses: HashMap<String, crate::agents::Pose>,
 }
 
 impl EventEmitter<Event> for MrsView {}
@@ -288,6 +290,7 @@ impl MrsView {
             ai_busy: false,
             ai: crate::ai_review::State::load(),
             ai_cfg: crate::ai_review::Config::load(),
+            poses: agent_poses(),
         }
     }
 
@@ -478,6 +481,7 @@ impl MrsView {
                 this.seen = std::fs::read_to_string(mrs::seen_file()).unwrap_or_default();
                 this.ai = crate::ai_review::State::load();
                 this.ai_cfg = crate::ai_review::Config::load();
+                this.poses = agent_poses();
                 this.lists = lists.map(Some);
                 if let Some(v) = fresh_review {
                     let n = this.notify.new_mrs(&v);
@@ -1751,6 +1755,20 @@ impl MrsView {
                             .child(div().w(px(14.)).flex_none().when_some(dot, |d, c| {
                                 d.child(div().size(px(7.)).rounded_full().bg(c))
                             }))
+                            .when_some(
+                                self.poses
+                                    .get(&r.key())
+                                    .copied()
+                                    .filter(|_| self.tab == Tab::Mine),
+                                |d, p| {
+                                    d.child(crate::agents_view::portrait(
+                                        &t,
+                                        crate::mergeavel::portrait(p),
+                                        p,
+                                        22.,
+                                    ))
+                                },
+                            )
                             .child(
                                 div()
                                     .w(px(200.))
@@ -3885,6 +3903,15 @@ impl MrsView {
     pub fn in_mr(&self) -> bool {
         self.open.is_some()
     }
+}
+
+fn agent_poses() -> HashMap<String, crate::agents::Pose> {
+    crate::agents::State::load()
+        .insts
+        .values()
+        .filter(|i| i.agent == "mergeavel")
+        .map(|i| (i.info.key.clone(), crate::agents::Pose::of(i, false)))
+        .collect()
 }
 
 impl Render for MrsView {

@@ -76,8 +76,8 @@ pub struct Sidebar {
     learned: HashSet<(PathBuf, String)>,
     /// comentários já mandados ao Claude, por worktree (`<id>.sent`)
     sent: HashMap<PathBuf, HashSet<u64>>,
-    /// worktree do Claude → MR em que o vigia desistiu do pipe (o shell atualiza a cada volta)
-    pub gave_up: HashMap<PathBuf, u64>,
+    /// os agentes que precisam de você ou ficaram prontos (o shell preenche)
+    pub agent_att: Vec<AttItem>,
     /// o pedido de permissão de cada pane bloqueado ("pediu permissão: npm test")
     asks: HashMap<String, String>,
     /// o card "Auditoria": (rodando, k, m, aberta, pronta e não vista)
@@ -104,6 +104,8 @@ pub enum Go {
     Review(String, PathBuf),
     Compare(String),
     Audit,
+    /// o detalhe de uma instância no modo Agentes
+    Agent(String),
 }
 
 /// Um item do `attention()` do protótipo; `p` é a prioridade (0 = permissão … 4 = daily).
@@ -404,7 +406,7 @@ impl Sidebar {
             mrs: HashMap::new(),
             learned: HashSet::new(),
             sent: HashMap::new(),
-            gave_up: HashMap::new(),
+            agent_att: Vec::new(),
             asks: HashMap::new(),
             audit: (false, String::new(), "nunca rodou".into(), false, false),
             focused_cwd: None,
@@ -459,6 +461,7 @@ impl Sidebar {
                         kind,
                         branch,
                         text,
+                        portrait: None,
                     });
                 }
             }
@@ -920,14 +923,6 @@ impl Sidebar {
                         go.clone(),
                     ));
                 }
-                if let Some(iid) = self.gave_up.get(&wt) {
-                    q.push(item(
-                        1,
-                        "vigia",
-                        format!("Vigia parou de tentar o pipe de !{iid} (3 falhas seguidas)"),
-                        go.clone(),
-                    ));
-                }
                 if m.sonar == mr::Status::Fail {
                     q.push(item(
                         1,
@@ -1005,6 +1000,7 @@ impl Sidebar {
                 go: Go::Audit,
             });
         }
+        q.extend(self.agent_att.iter().cloned());
         q.sort_by_key(|i| i.p);
         q
     }

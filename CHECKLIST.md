@@ -466,6 +466,28 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - Desvio: o "Ver como fica no celular" do diálogo é só do protótipo (demonstração); o app não tem.
 - Extensão do protótipo: a tela do celular não existia; usa os mesmos tokens do `:root`. Publicado em claude.ai/artifact/N8zbGP664BMZGS6fxJCnDP
 
+## Agentes: motor + Mergeável
+
+- [x] Spike das permissões do `claude -p` (isolado, `dontAsk`, perfil do revisor, base de conhecimento)
+- [x] Protótipo: modo Agentes (Precisa de você · Cuidando sozinho · detalhe), Fila, mascote, card do Mergeável na aba MR, pose na lista "Meus"
+- [x] Identidade do Mergeável: `agents/mergeavel/agent.json`, `prompt.md`, retratos por pose
+- [x] Motor `src/agents.rs`: `AgentDef`, trait `Kind`, estado, comando, execução, loop
+- [x] Mergeável `src/mergeavel.rs`: instâncias, pendências, undraft, publicação, worktree, aviso de pronto; `mr_watch.rs` apagado
+- [ ] Limpeza ignora worktrees de agentes vivos (depois do merge da limpeza de worktrees soltas)
+- [x] UI: modo Agentes (`Alt+9`), Ver no terminal, mascote/Fila/aba MR/lista "Meus", vigia antigo fora do `shell.rs`
+- [ ] Verificação: clippy, testes, teste real na sessão `maestro-test`, prints com dados demo, PR com CI verde
+- Canvas do desenho: claude.ai/artifact/XjuxJXY9UFNL8EFwTEUfwR
+- Spike 1.1 (claude 2.1.347, `--restricted --tools … --settings --strict-mcp-config --permission-mode dontAsk`, `GITLAB_TOKEN=` `GLAB_CONFIG_DIR` vazio): editar, `npm test`, `git add` e `git commit` passam; `git push`, `glab api …/merge -X PUT`, `glab api … -f state_event=close` e `Write` fora da pasta são negados sem pergunta. `npm run evil` (script com `git push --force`) passou e criou a branch no remoto bare: furo de Bash aceito como risco, coberto por branch protection. Commit só casa com o allow como `git commit …` simples (sem `git -c … commit`): o prompt pede assim
+- Spike 1.2: não precisou, o `--restricted` não barra o `git commit`
+- Spike 1.3: `--resume <id>` com as mesmas flags continua a sessão (mesmo `session_id`, lembra a conversa) e o `result` do stream-json traz `session_id` e `total_cost_usd`
+- Spike 1.4: perfil do revisor (`--setting-sources user --add-dir <outro> --settings` com hook `PreToolUse` + `--json-schema`): lê arquivo do outro repo, o hook nega o comando com `UPDATE`, a saída vem em `structured_output` no schema, skill do usuário sem shell embutido carrega (a `pipe`, que roda glab no carregamento, é negada pelo `dontAsk`)
+- Spike 1.5: a base de conhecimento (conector do claude.ai) não aparece com `--strict-mcp-config`; sem ele, com `allow` só de `mcp__claude_ai_Base_Conhecimento__list_squads` e `dontAsk`, a chamada funciona. Vira `mcp_strict: false` no `agent.json`
+- Retratos: `agents/mergeavel/poses/<pose>.svg` saem da prancheta "Mergeável · retrato" do canvas com os valores de cada pose; os PNG são `google-chrome --headless=new --default-background-color=00000000 --window-size=256,256 --screenshot=<pose>.png file://<pose>.svg`
+- Desvio: o Mergeável roda sem MCP do Sonar (é plugin de um projeto só, fora do `~/.claude.json`); o Sonar chega pelo log do job em `.maestro/` e pela cobertura local
+- Teste de ponta a ponta do motor (`cargo test e2e -- --ignored --test-threads=1`, glab e claude falsos, remoto `file://`): pipeline vermelho → commit do agente, push e resposta pelo Maestro; resposta na thread → esperando outros; verde → saiu do draft e revisão própria com `--resume`; pronto → um aviso só; pergunta → segura até a resposta, que entra no prompt; MR saiu → worktree removida
+- Teste real na sessão `maestro-test` (app de verdade, glab e claude falsos, tudo isolado por env): os agentes rodam sozinhos na abertura sem nenhum pane; mascote com o retrato e "Agentes 1"/"Fila 1"; modo Agentes igual ao protótipo; resposta digitada → mesma sessão (`--resume`), commit publicado em `feat` e resposta postada na thread; "Ver no terminal" abriu o workspace e segurou o agente por duas voltas com pendência nova, e ao fechar ele rodou; Pausar segurou por duas voltas; no modo Agentes o mascote não aparece. O `claude` do terminal aberto é o real do zsh de login (parou na pergunta de confiança), como a memória avisa
+- 8.3 conferida no código: o motor não usa `agent.prompt`; o único `pane.send_text` digita `claude --resume` no terminal que o "Ver no terminal" acabou de criar
+
 ## Backlog (não entra sem decisão)
 
 - Conflitos entre features (ripwire branch conflicts)

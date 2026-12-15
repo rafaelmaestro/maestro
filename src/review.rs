@@ -57,6 +57,8 @@ pub enum Event {
     MrOpenedIid(u64),
     /// `arquivo:linha` no editor externo
     OpenIn(String, u32),
+    /// o card do Mergeável: o detalhe dele no modo Agentes
+    OpenAgent(String),
 }
 
 struct Draft {
@@ -269,6 +271,7 @@ impl Review {
                 mr_tab::Event::Conclude => cx.emit(Event::Conclude),
                 mr_tab::Event::Toast(m) => cx.emit(Event::Toast(m.clone(), None)),
                 mr_tab::Event::Opened(iid) => cx.emit(Event::MrOpenedIid(*iid)),
+                mr_tab::Event::OpenAgent(k) => cx.emit(Event::OpenAgent(k.clone())),
             })
             .detach();
             cx.observe(&m, |_, _, cx| cx.notify()).detach();
