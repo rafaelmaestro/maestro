@@ -727,6 +727,21 @@ impl AgentsView {
                                             .text_size(px(12.5))
                                             .text_color(pose_color(&t, p))
                                             .child(p.word()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ag-budget")
+                                            .text_size(px(12.))
+                                            .text_color(t.muted)
+                                            .cursor_pointer()
+                                            .hover(|d| d.text_color(t.fg))
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.raise_budget(cx)),
+                                            )
+                                            .child(format!(
+                                                "teto {} por execução · aumentar",
+                                                money(budget)
+                                            )),
                                     ),
                             ),
                     )
@@ -837,16 +852,6 @@ impl AgentsView {
                     .child(
                         button(&t, "ag-web", "Abrir no GitLab ↗", false)
                             .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        button(
-                            &t,
-                            "ag-budget",
-                            &format!("Teto {} · aumentar", money(budget)),
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.raise_budget(cx))),
                     ),
             )
     }
