@@ -1,0 +1,38 @@
+{
+  "name": "mergeavel",
+  "title": "Mergeável",
+  "role": "Agente dos seus MRs · estrategista de merges",
+  "color": "#8be9fd",
+  "isolation": "restricted",
+  "tools": ["Read", "Edit", "Write", "Grep", "Glob", "Bash"],
+  "allow": [
+    "Read", "Edit", "Write", "Grep", "Glob",
+    "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
+    "Bash(git add:*)", "Bash(git commit:*)", "Bash(git rebase:*)", "Bash(git restore:*)",
+    "Bash(git rev-parse:*)", "Bash(git merge-base:*)", "Bash(git checkout:*)", "Bash(git stash:*)",
+    "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(grep:*)"
+  ],
+  "allow_by_file": {
+    "package.json": ["Bash(npm:*)", "Bash(npx:*)", "Bash(pnpm:*)", "Bash(yarn:*)", "Bash(node:*)"],
+    "Cargo.toml": ["Bash(cargo:*)"],
+    "go.mod": ["Bash(go:*)"],
+    "pyproject.toml": ["Bash(pip:*)", "Bash(pytest:*)", "Bash(uv:*)", "Bash(python3:*)"],
+    "requirements.txt": ["Bash(pip:*)", "Bash(pytest:*)", "Bash(python3:*)"],
+    "Makefile": ["Bash(make:*)"]
+  },
+  "deny": [
+    "Bash(git push:*)", "Bash(git fetch:*)", "Bash(git pull:*)", "Bash(git remote:*)", "Bash(git config:*)",
+    "Bash(glab:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)", "Bash(scp:*)",
+    "Bash(kubectl:*)", "Bash(gcloud:*)", "Bash(terraform:*)", "Bash(helm:*)", "Bash(docker:*)",
+    "Read(~/.ssh/**)", "Read(~/.config/glab-cli/**)", "Read(~/.claude.json)", "Read(~/.config/gcloud/**)"
+  ],
+  "add_dirs": [],
+  "mcp": [],
+  "mcp_strict": true,
+  "hooks": [],
+  "output": "block",
+  "schema": null,
+  "system": [],
+  "budget_usd": 2.0,
+  "max_failures": 3
+}

@@ -1,0 +1,930 @@
+//! O modo Agentes (Alt+9): quem precisa de você, quem está cuidando sozinho, e o detalhe de cada um.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+use gpui_kit::{prelude::FluentBuilder, *};
+use serde_json::json;
+
+use crate::{
+    agents::{self, Event as Ev, Inst, Kind, Limits, Owner, Pose, State, Status},
+    form::{FieldEvent, TextField, button},
+    herdr::Herdr,
+    mergeavel::Mergeavel,
+    mrs::Row,
+    sidebar::{AttItem, Go},
+    theme::Theme,
+};
+
+pub enum Event {
+    Toast(String),
+    /// o estado mudou: a Fila e o contador da barra releem
+    Changed,
+    /// (chave da instância, pergunta ou pronto, título do aviso, texto)
+    Notify(String, bool, String, String),
+}
+
+/// O PNG de uma pose, decodificado uma vez por processo.
+pub fn image_of(bytes: &'static [u8]) -> Arc<Image> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, Arc<Image>>>> = OnceLock::new();
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(bytes.as_ptr() as usize)
+        .or_insert_with(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())))
+        .clone()
+}
+
+pub fn pose_color(t: &Theme, p: Pose) -> Hsla {
+    match p {
+        Pose::Work => t.cyan,
+        Pose::Ask => t.orange,
+        Pose::Sleep => t.comment,
+        Pose::Ready => t.ok,
+        Pose::Stuck => rgb(0xff5555).into(),
+    }
+}
+
+/// O retrato com o anel do estado (o anel é borda: não faz parte da imagem).
+pub fn portrait(t: &Theme, bytes: &'static [u8], p: Pose, size: f32) -> Div {
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .border_2()
+        .border_color(pose_color(t, p))
+        .overflow_hidden()
+        .child(img(image_of(bytes)).size(px(size)))
+}
+
+pub struct AgentsView {
+    mergeavel: Arc<Mergeavel>,
+    kinds: Vec<Arc<dyn Kind>>,
+    state: Arc<Mutex<State>>,
+    snap: State,
+    running: Arc<Mutex<HashSet<String>>>,
+    now: Arc<Mutex<HashMap<String, String>>>,
+    taken: HashMap<String, String>,
+    busy: bool,
+    sel: Option<String>,
+    seen: HashSet<String>,
+    hist: bool,
+    answer: Entity<TextField>,
+    herdr: Option<Arc<Herdr>>,
+    focus: FocusHandle,
+    theme: Theme,
+    _repaint: Option<Task<()>>,
+}
+
+impl EventEmitter<Event> for AgentsView {}
+
+impl AgentsView {
+    pub fn new(theme: Theme, herdr: Option<Arc<Herdr>>, cx: &mut Context<Self>) -> Self {
+        let mergeavel = Arc::new(Mergeavel::new());
+        let kinds: Vec<Arc<dyn Kind>> = vec![mergeavel.clone()];
+        let old = std::env::var_os("MAESTRO_MR_WATCH").map_or_else(
+            || {
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                    .join(".local/share/maestro/mr-watch.json")
+            },
+            std::path::PathBuf::from,
+        );
+        let _ = std::fs::remove_file(old);
+        let state = State::load();
+        let answer =
+            cx.new(|cx| TextField::new(theme.clone(), "", "Sua resposta…", false, false, cx));
+        cx.subscribe(&answer, |this, _, e: &FieldEvent, cx| {
+            if matches!(e, FieldEvent::Submit) {
+                this.act(cx);
+            }
+        })
+        .detach();
+        Self {
+            mergeavel,
+            kinds,
+            snap: state.clone(),
+            state: Arc::new(Mutex::new(state)),
+            running: Arc::default(),
+            now: Arc::default(),
+            taken: HashMap::new(),
+            busy: false,
+            sel: None,
+            seen: HashSet::new(),
+            hist: false,
+            answer,
+            herdr,
+            focus: cx.focus_handle(),
+            theme,
+            _repaint: None,
+        }
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.snap.insts.values().filter(|i| i.needs_user()).count()
+    }
+
+    pub fn select(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.sel = Some(key.to_string());
+        self.seen.insert(key.to_string());
+        cx.emit(Event::Changed);
+        self.hist = false;
+        cx.notify();
+    }
+
+    fn kind(kinds: &[Arc<dyn Kind>], agent: &str) -> Option<Arc<dyn Kind>> {
+        kinds.iter().find(|k| k.def().name == agent).cloned()
+    }
+
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        if let Ok(s) = self.state.try_lock() {
+            self.snap = s.clone();
+        }
+        cx.emit(Event::Changed);
+        cx.notify();
+    }
+
+    /// Os itens da Fila: quem precisa de você e quem ficou pronto (até você abrir o detalhe).
+    pub fn attention(&self) -> Vec<AttItem> {
+        let mut q = vec![];
+        for (k, i) in &self.snap.insts {
+            let title = Self::kind(&self.kinds, &i.agent)
+                .map_or_else(String::new, |k| k.def().title.clone());
+            if i.needs_user() {
+                q.push(AttItem {
+                    p: 0,
+                    tag: "agente",
+                    text: format!("{title} · {}: {}", i.info.reference, self.line(k, i)),
+                    go: Go::Agent(k.clone()),
+                });
+            } else if i.ready() && !self.seen.contains(k) {
+                q.push(AttItem {
+                    p: 2,
+                    tag: "agente",
+                    text: format!("{title} · {} pronto para o merge", i.info.reference),
+                    go: Go::Agent(k.clone()),
+                });
+            }
+        }
+        q
+    }
+
+    /// O retrato da instância na pose de agora (o aviso do mascote).
+    pub fn portrait_of(&self, key: &str) -> Option<Arc<Image>> {
+        let i = self.snap.insts.get(key)?;
+        let b = self.bytes(i, self.pose(key, i));
+        (!b.is_empty()).then(|| image_of(b))
+    }
+
+    fn emit_events(&mut self, events: Vec<Ev>, cx: &mut Context<Self>) {
+        for e in events {
+            let (key, ask) = match e {
+                Ev::NeedsUser(k) => (k, true),
+                Ev::Ready(k) => (k, false),
+                Ev::Gone(_) => continue,
+            };
+            let Some(i) = self.snap.insts.get(&key) else {
+                continue;
+            };
+            let title = Self::kind(&self.kinds, &i.agent)
+                .map_or_else(String::new, |k| k.def().title.clone());
+            let text = if ask {
+                i.ask
+                    .clone()
+                    .or_else(|| i.stuck.clone())
+                    .unwrap_or_default()
+            } else {
+                "pronto para o merge".into()
+            };
+            cx.emit(Event::Notify(
+                key.clone(),
+                ask,
+                format!("{title} · {}", i.info.reference),
+                text,
+            ));
+        }
+    }
+
+    /// Uma volta do heartbeat: a inbox "Meus" chega do polling de 60 s.
+    pub fn tick(&mut self, me: String, rows: Vec<Row>, cx: &mut Context<Self>) {
+        self.mergeavel.set_rows(&me, rows);
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let (kinds, state, running, herdr) = (
+            self.kinds.clone(),
+            self.state.clone(),
+            self.running.clone(),
+            self.herdr.clone(),
+        );
+        let mut taken = self.taken.clone();
+        cx.spawn(async move |this, cx| {
+            let (events, keys, taken) = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(h) = &herdr {
+                        let panes = h.panes().map(|v| v.to_string()).unwrap_or_default();
+                        taken.retain(|_, p| panes.contains(p.as_str()));
+                    }
+                    let memos = agents::memos(&state.lock().unwrap());
+                    let fetched: Vec<_> = kinds
+                        .iter()
+                        .map(|k| agents::collect(k.as_ref(), &memos))
+                        .collect();
+                    let run = running.lock().unwrap().clone();
+                    let mut events = vec![];
+                    let mut gone = vec![];
+                    let keys = {
+                        let mut st = state.lock().unwrap();
+                        for (k, f) in kinds.iter().zip(fetched) {
+                            let (e, g) = agents::apply(k.as_ref(), &mut st, f, &run);
+                            events.extend(e);
+                            gone.extend(g.into_iter().map(|i| (k.clone(), i)));
+                        }
+                        let keys = agents::due(
+                            &mut st,
+                            &run,
+                            &taken.keys().cloned().collect(),
+                            &Limits::from_env(),
+                        );
+                        st.save();
+                        keys
+                    };
+                    for (k, i) in gone {
+                        k.gone(&i);
+                    }
+                    (events, keys, taken)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.taken = taken;
+                this.sync(cx);
+                this.emit_events(events, cx);
+                this.launch(keys, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Roda o que está devido sem reler o GitLab (depois de uma resposta ou de "Tentar de novo").
+    fn kick(&mut self, cx: &mut Context<Self>) {
+        let keys = {
+            let run = self.running.lock().unwrap().clone();
+            let taken: HashSet<String> = self.taken.keys().cloned().collect();
+            let Ok(mut st) = self.state.try_lock() else {
+                return;
+            };
+            let k = agents::due(&mut st, &run, &taken, &Limits::from_env());
+            st.save();
+            k
+        };
+        self.sync(cx);
+        self.launch(keys, cx);
+    }
+
+    fn launch(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        for key in keys {
+            let Some(kind) = self
+                .snap
+                .insts
+                .get(&key)
+                .and_then(|i| Self::kind(&self.kinds, &i.agent))
+            else {
+                continue;
+            };
+            self.running.lock().unwrap().insert(key.clone());
+            let what = self.snap.insts.get(&key).map(|i| {
+                let open: Vec<&str> = i
+                    .items
+                    .iter()
+                    .filter(|x| x.open_for_agent())
+                    .map(|x| x.label.as_str())
+                    .collect();
+                format!(
+                    "{} · {}: {}",
+                    kind.def().title,
+                    i.info.reference,
+                    if open.is_empty() {
+                        "sua resposta".into()
+                    } else {
+                        open.join(", ").to_lowercase()
+                    }
+                )
+            });
+            if let Some(w) = what {
+                cx.emit(Event::Toast(w));
+            }
+            let (state, now, k2) = (self.state.clone(), self.now.clone(), key.clone());
+            cx.spawn(async move |this, cx| {
+                let (events, toast) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let info = state.lock().unwrap().insts.get(&k2).map(|i| i.info.clone());
+                        let job = info
+                            .ok_or_else(|| "instância sumiu".to_string())
+                            .and_then(|i| kind.workspace(&i))
+                            .and_then(|dir| {
+                                let mut st = state.lock().unwrap();
+                                agents::start_with(kind.as_ref(), &mut st, &k2, dir)
+                            });
+                        let job = match job {
+                            Ok(j) => j,
+                            Err(e) => {
+                                let mut st = state.lock().unwrap();
+                                if let Some(i) = st.insts.get_mut(&k2) {
+                                    i.log(format!("não consegui preparar a pasta: {e}"));
+                                    i.last_sent.clear();
+                                }
+                                st.save();
+                                return (vec![], None);
+                            }
+                        };
+                        {
+                            let mut st = state.lock().unwrap();
+                            if let Some(i) = st.insts.get_mut(&k2) {
+                                for n in &job.notes {
+                                    i.log(n.clone());
+                                }
+                            }
+                        }
+                        let n2 = now.clone();
+                        let kk = k2.clone();
+                        let res = agents::execute(&job, "claude", &move |s| {
+                            n2.lock().unwrap().insert(kk.clone(), s);
+                        });
+                        now.lock().unwrap().remove(&k2);
+                        let (before, mut events, publish) = {
+                            let mut st = state.lock().unwrap();
+                            let before = st.insts.get(&k2).map_or(0., |i| i.cost);
+                            let (e, p) = agents::settle(kind.as_ref(), &mut st, &k2, res);
+                            (before, e, p)
+                        };
+                        if let Some(mut p) = publish {
+                            let lines = kind.publish(&p.info, &job.dir, &p.out, &mut p.memo);
+                            events.extend(agents::conclude(
+                                &mut state.lock().unwrap(),
+                                &k2,
+                                p,
+                                lines,
+                            ));
+                        }
+                        let st = state.lock().unwrap();
+                        let toast = st.insts.get(&k2).map(|i| {
+                            format!(
+                                "{} · {}: {}",
+                                kind.def().title,
+                                i.info.reference,
+                                i.history.first().map_or("terminou".into(), |h| h.1.clone())
+                            )
+                            .replace(
+                                "execução terminou",
+                                &format!("terminou (US$ {:.2})", i.cost - before).replace('.', ","),
+                            )
+                        });
+                        st.save();
+                        (events, toast)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.running.lock().unwrap().remove(&key);
+                    this.sync(cx);
+                    if let Some(t) = toast {
+                        cx.emit(Event::Toast(t));
+                    }
+                    this.emit_events(events, cx);
+                });
+            })
+            .detach();
+        }
+        self.repaint_while_running(cx);
+    }
+
+    /// A linha "agora" muda durante a execução: redesenha a cada segundo enquanto algo roda.
+    fn repaint_while_running(&mut self, cx: &mut Context<Self>) {
+        if self._repaint.is_some() || self.running.lock().unwrap().is_empty() {
+            return;
+        }
+        self._repaint = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    this.sync(cx);
+                    if this.running.lock().unwrap().is_empty() {
+                        this._repaint = None;
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn edit(&mut self, key: &str, f: impl FnOnce(&mut Inst), cx: &mut Context<Self>) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(i) = st.insts.get_mut(key) {
+                f(i);
+            }
+            st.save();
+        }
+        self.sync(cx);
+    }
+
+    /// O botão da pergunta: responder ou tentar de novo.
+    fn act(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.current() else { return };
+        let Some(i) = self.snap.insts.get(&key) else {
+            return;
+        };
+        if i.ask.is_some() {
+            let text = self.answer.read(cx).value.trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            self.edit(
+                &key,
+                |i| {
+                    i.log(format!("você respondeu: {text}"));
+                    i.answer = Some(text);
+                },
+                cx,
+            );
+            self.answer.update(cx, |a, cx| a.set(String::new(), cx));
+        } else if i.stuck.is_some() {
+            self.edit(&key, Inst::retry, cx);
+        }
+        self.kick(cx);
+    }
+
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.current() else { return };
+        self.edit(
+            &key,
+            |i| {
+                i.paused = !i.paused;
+                i.log(if i.paused {
+                    "pausado por você"
+                } else {
+                    "retomado por você"
+                });
+            },
+            cx,
+        );
+        if !self.snap.insts.get(&key).is_some_and(|i| i.paused) {
+            self.kick(cx);
+        }
+    }
+
+    fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.current() else { return };
+        if self.running.lock().unwrap().contains(&key) {
+            return cx.emit(Event::Toast(
+                "O agente está rodando: espere a execução terminar".into(),
+            ));
+        }
+        let Some(i) = self.snap.insts.get(&key) else {
+            return;
+        };
+        let (Some(dir), Some(session), Some(h)) =
+            (i.dir.clone(), i.session.clone(), self.herdr.clone())
+        else {
+            return cx.emit(Event::Toast("O agente ainda não rodou neste MR".into()));
+        };
+        let label = i.info.reference.clone();
+        let r = h.call(
+            "workspace.create",
+            json!({ "cwd": dir, "label": label, "focus": true }),
+        );
+        let pane = r
+            .ok()
+            .and_then(|v| v["root_pane"]["pane_id"].as_str().map(String::from));
+        let Some(p) = pane else {
+            return cx.emit(Event::Toast("O herdr não abriu o terminal".into()));
+        };
+        let _ = h.call(
+            "pane.send_text",
+            json!({ "pane_id": p, "text": format!("claude --resume {session}\r") }),
+        );
+        self.taken.insert(key, p);
+        cx.emit(Event::Toast(format!("Sessão do agente de {label} aberta: enquanto o terminal estiver aberto, ele não roda sozinho")));
+        cx.notify();
+    }
+
+    fn current(&self) -> Option<String> {
+        self.sel
+            .clone()
+            .filter(|k| self.snap.insts.contains_key(k))
+            .or_else(|| self.ordered().first().map(|(k, _)| k.clone()))
+    }
+
+    /// Precisa de você primeiro; o resto na ordem do estado.
+    fn ordered(&self) -> Vec<(String, &Inst)> {
+        let mut v: Vec<(String, &Inst)> = self
+            .snap
+            .insts
+            .iter()
+            .map(|(k, i)| (k.clone(), i))
+            .collect();
+        v.sort_by_key(|(_, i)| !i.needs_user());
+        v
+    }
+
+    fn pose(&self, key: &str, i: &Inst) -> Pose {
+        Pose::of(i, self.running.lock().unwrap().contains(key))
+    }
+
+    fn bytes(&self, i: &Inst, p: Pose) -> &'static [u8] {
+        Self::kind(&self.kinds, &i.agent).map_or(&[], |k| k.portrait(p))
+    }
+
+    fn line(&self, key: &str, i: &Inst) -> String {
+        if let Some(e) = &i.error {
+            return e.clone();
+        }
+        if let Some(a) = &i.ask {
+            return a.clone();
+        }
+        if let Some(s) = &i.stuck {
+            return s.clone();
+        }
+        if let Some(n) = self.now.lock().unwrap().get(key) {
+            return n.clone();
+        }
+        if i.paused {
+            return "pausado por você".into();
+        }
+        let p = self.pose(key, i);
+        i.items
+            .iter()
+            .find(|x| x.open_for_agent())
+            .or_else(|| i.items.iter().find(|x| x.status != Status::Ok))
+            .map_or_else(
+                || p.word().to_string(),
+                |x| format!("{}: {}", x.label, x.detail),
+            )
+    }
+
+    fn detail(&self, key: &str, i: &Inst, cx: &mut Context<Self>) -> Div {
+        let t = self.theme.clone();
+        let p = self.pose(key, i);
+        let running = self.running.lock().unwrap().contains(key);
+        let ask = i
+            .ask
+            .clone()
+            .map(|a| ("Pergunta para você", a, true, "Responder"))
+            .or_else(|| {
+                i.stuck
+                    .clone()
+                    .map(|s| ("Parei de tentar", s, false, "Tentar de novo"))
+            });
+        let mut goal: Vec<(String, String, Hsla, &'static str)> = vec![];
+        for it in &i.items {
+            if goal.iter().any(|g| g.0 == it.label) {
+                continue;
+            }
+            let worst = i
+                .items
+                .iter()
+                .filter(|x| x.label == it.label)
+                .find(|x| x.status != Status::Ok)
+                .unwrap_or(it);
+            let (c, mark) = match (worst.status, worst.owner) {
+                (Status::Ok, _) => (t.ok, "✓"),
+                (_, Owner::Agent) if running => (t.cyan, "⟳"),
+                (_, Owner::Agent) => (rgb(0xff5555).into(), "✗"),
+                _ => (rgb(0xf1fa8c).into(), "◷"),
+            };
+            goal.push((it.label.clone(), worst.detail.clone(), c, mark));
+        }
+        div()
+            .w(px(420.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(t.panel)
+            .border_l_1()
+            .border_color(t.line)
+            .child(
+                div()
+                    .id("ag-detail")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(20.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .items_center()
+                            .child(portrait(&t, self.bytes(i, p), p, 60.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(i.info.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(t.mono.clone())
+                                            .text_size(px(12.))
+                                            .text_color(t.muted)
+                                            .child(format!(
+                                                "{} · {}",
+                                                i.info.reference, i.info.branch
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(pose_color(&t, p))
+                                            .child(p.word()),
+                                    ),
+                            ),
+                    )
+                    .map(|d| match ask {
+                        Some((title, text, input, label)) => d.child(
+                            div()
+                                .p(px(14.))
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(t.orange)
+                                .bg(Hsla {
+                                    a: 0.10,
+                                    ..t.orange
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                                .child(div().child(text))
+                                .when(input, |d| d.child(self.answer.clone()))
+                                .child(
+                                    div().flex().child(
+                                        button(&t, "ag-act", label, true)
+                                            .on_click(cx.listener(|this, _, _, cx| this.act(cx))),
+                                    ),
+                                ),
+                        ),
+                        None => d.child(div().text_color(t.muted).child(self.line(key, i))),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .children(goal.into_iter().map(|(n, d, c, m)| {
+                                div()
+                                    .flex()
+                                    .gap(px(10.))
+                                    .items_center()
+                                    .child(div().w(px(14.)).text_color(c).child(m))
+                                    .child(div().w(px(110.)).flex_none().child(n))
+                                    .child(div().min_w_0().truncate().text_color(t.muted).child(d))
+                            })),
+                    )
+                    .child(
+                        div().flex().child(
+                            button(
+                                &t,
+                                "ag-hist",
+                                &if self.hist {
+                                    "Esconder histórico".to_string()
+                                } else {
+                                    format!("Ver histórico ({})", i.history.len())
+                                },
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hist = !this.hist;
+                                cx.notify();
+                            })),
+                        ),
+                    )
+                    .when(self.hist, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .children(i.history.iter().map(|(h, x)| {
+                                    div()
+                                        .flex()
+                                        .gap(px(10.))
+                                        .text_size(px(12.5))
+                                        .child(
+                                            div()
+                                                .w(px(40.))
+                                                .flex_none()
+                                                .text_color(t.muted)
+                                                .child(h.clone()),
+                                        )
+                                        .child(div().min_w_0().child(x.clone()))
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .px(px(20.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        button(&t, "ag-term", "Ver no terminal", false)
+                            .when(running, |b| b.opacity(0.5))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))),
+                    )
+                    .child(
+                        button(
+                            &t,
+                            "ag-pause",
+                            if i.paused { "Retomar" } else { "Pausar" },
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                    ),
+            )
+    }
+}
+
+impl Render for AgentsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.clone();
+        let cur = self.current();
+        let list = self.ordered();
+        let needs: Vec<_> = list.iter().filter(|(_, i)| i.needs_user()).collect();
+        let others: Vec<_> = list.iter().filter(|(_, i)| !i.needs_user()).collect();
+        let row = |k: &String, i: &Inst, cx: &mut Context<Self>| {
+            let on = cur.as_deref() == Some(k.as_str());
+            let p = self.pose(k, i);
+            let key = k.clone();
+            div()
+                .id(SharedString::from(format!("ag-n-{k}")))
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .bg(if on { rgb(0x353748).into() } else { t.raise })
+                .border_1()
+                .border_color(if on {
+                    t.accent
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.select(&key, cx)))
+                .child(portrait(&t, self.bytes(i, p), p, 48.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(i.info.title.clone()),
+                        )
+                        .child(div().truncate().text_color(t.muted).child(self.line(k, i))),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(12.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(t.accent)
+                        .text_color(rgb(0x282a36))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(if i.ask.is_some() {
+                            "Responder"
+                        } else {
+                            "Tentar de novo"
+                        }),
+                )
+        };
+        let tile = |k: &String, i: &Inst, cx: &mut Context<Self>| {
+            let on = cur.as_deref() == Some(k.as_str());
+            let p = self.pose(k, i);
+            let key = k.clone();
+            div()
+                .id(SharedString::from(format!("ag-t-{k}")))
+                .w(px(180.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .pt(px(14.))
+                .pb(px(12.))
+                .rounded(px(10.))
+                .bg(if on { rgb(0x353748).into() } else { t.raise })
+                .border_1()
+                .border_color(if on {
+                    t.accent
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.select(&key, cx)))
+                .child(portrait(&t, self.bytes(i, p), p, 60.))
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(i.info.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(if i.error.is_some() {
+                            t.muted
+                        } else {
+                            pose_color(&t, p)
+                        })
+                        .child(if i.error.is_some() {
+                            "não acompanhado"
+                        } else if i.paused {
+                            "pausado por você"
+                        } else {
+                            p.word()
+                        }),
+                )
+        };
+        let rows: Vec<_> = needs.iter().map(|(k, i)| row(k, i, cx)).collect();
+        let tiles: Vec<_> = others.iter().map(|(k, i)| tile(k, i, cx)).collect();
+        let detail = cur
+            .clone()
+            .and_then(|k| self.snap.insts.get(&k).cloned().map(|i| (k, i)))
+            .map(|(k, i)| self.detail(&k, &i, cx));
+        div()
+            .track_focus(&self.focus)
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .bg(t.win)
+            .text_color(t.fg)
+            .font_family(t.sans)
+            .text_size(px(14.))
+            .child(
+                div()
+                    .id("ag-list")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .px(px(32.))
+                    .py(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .when(list.is_empty(), |d| {
+                        d.child(div().text_color(t.muted).child(
+                            "Nenhum MR seu aberto agora. Quando você abrir um, o Mergeável começa a cuidar dele na próxima volta (até 60 s).",
+                        ))
+                    })
+                    .when(!rows.is_empty(), |d| {
+                        d.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.orange).child("Precisa de você"))
+                            .children(rows)
+                    })
+                    .when(!tiles.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .mt(px(if needs.is_empty() { 0. } else { 18. }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.muted)
+                                .child("Cuidando sozinho"),
+                        )
+                        .child(div().flex().flex_wrap().gap(px(10.)).children(tiles))
+                    }),
+            )
+            .children(detail)
+    }
+}

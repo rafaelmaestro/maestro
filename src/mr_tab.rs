@@ -18,6 +18,8 @@ pub enum Event {
     Toast(String),
     /// o MR do repo abriu enquanto a aba existia (iid)
     Opened(u64),
+    /// "Abrir em Agentes" no card do Mergeável (chave da instância)
+    OpenAgent(String),
 }
 
 /// A aba MR da feature (`renderMRTab` do protótipo), com o pré-voo antes do `/mr`.
@@ -27,8 +29,8 @@ pub struct MrTab {
     base: String,
     feature_id: Option<String>,
     pub fetch: Option<Fetch>,
-    /// o vigia deste MR (lido do estado que o shell grava)
-    watch: Option<crate::mr_watch::Watch>,
+    /// o Mergeável deste MR (chave, instância), lido do estado que o motor grava
+    watch: Option<(String, crate::agents::Inst)>,
     checks: Option<Vec<Check>>,
     sent: HashSet<u64>,
     theme: Theme,
@@ -65,8 +67,11 @@ impl MrTab {
                     .spawn(async move {
                         let f = mr::fetch(&r, &b);
                         let w = match &f {
-                            Fetch::Mr(m) => crate::mr_watch::State::key_of(&m.web_url, m.iid)
-                                .and_then(|k| crate::mr_watch::State::load().get(&k).cloned()),
+                            Fetch::Mr(m) => crate::mergeavel::state_key(&m.web_url, m.iid)
+                                .and_then(|k| {
+                                    let i = crate::agents::State::load().insts.remove(&k)?;
+                                    Some((k, i))
+                                }),
                             _ => None,
                         };
                         (f, w)
@@ -74,7 +79,7 @@ impl MrTab {
                     .await;
                 if this
                     .update(cx, |this, cx| {
-                        // o vigia também manda comentário ao Claude: o que ele mandou fica "enviado ao Claude"
+                        // o Mergeável também responde comentários: o que ele respondeu fica marcado como enviado
                         if let Some(id) = &this.feature_id {
                             let n = this.sent.len();
                             this.sent.extend(
@@ -222,69 +227,61 @@ impl MrTab {
             .gap(px(6.))
     }
 
-    /// O `watchCard` do protótipo: o vigia que manda pipe, threads e achados ao agente do MR.
-    fn watch_card(&self, m: &mr::Mr) -> Option<Div> {
-        let w = self.watch.as_ref().filter(|_| !m.merged && !m.closed)?;
+    /// O card do Mergeável: retrato, estado, o que falta e o atalho para o detalhe no modo Agentes.
+    fn watch_card(&self, m: &mr::Mr, cx: &mut Context<Self>) -> Option<Div> {
+        let (key, i) = self.watch.clone().filter(|_| !m.merged && !m.closed)?;
         let t = &self.theme;
-        let proj = crate::mr_watch::State::key_of(&m.web_url, m.iid)?
-            .rsplit_once('!')?
-            .0
-            .rsplit('/')
-            .next()?
-            .to_string();
-        let (pipe, pc) = match m.pipe {
-            Status::Ok => ("pipe ✓", t.ok),
-            Status::Fail => ("pipe ✗", red()),
-            Status::Running => ("pipe ⟳", yellow()),
-            Status::None => ("sem pipe", t.muted),
-        };
-        let rev = match (w.reviewed, w.found) {
-            (false, _) => "revisão espera o verde".to_string(),
-            (true, None) => "revisando ⟳".to_string(),
-            (true, Some(0)) => "revisão sem achados".to_string(),
-            (true, Some(n)) => format!(
-                "revisão: {n} achado{} enviado{}",
-                if n > 1 { "s" } else { "" },
-                if n > 1 { "s" } else { "" }
-            ),
-        };
-        let s = if w.threads.len() == 1 { "" } else { "s" };
+        let p = crate::agents::Pose::of(&i, false);
+        let mut labels: Vec<&str> = vec![];
+        for it in &i.items {
+            if !labels.contains(&it.label.as_str()) {
+                labels.push(&it.label);
+            }
+        }
+        let rows = labels.into_iter().map(|l| {
+            let worst = i
+                .items
+                .iter()
+                .filter(|x| x.label == l)
+                .find(|x| x.status != crate::agents::Status::Ok)
+                .or_else(|| i.items.iter().find(|x| x.label == l));
+            let (mark, c) = match worst.map(|x| (x.status, x.owner)) {
+                Some((crate::agents::Status::Ok, _)) => ("✓", t.ok),
+                Some((_, crate::agents::Owner::Agent)) => ("✗", red()),
+                _ => ("◷", yellow()),
+            };
+            div()
+                .flex()
+                .gap(px(10.))
+                .child(div().w(px(14.)).text_color(c).child(mark))
+                .child(div().w(px(110.)).child(l.to_string()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.muted)
+                        .child(worst.map_or(String::new(), |x| x.detail.clone())),
+                )
+        });
         Some(
             self.card()
                 .child(
-                    self.h4("")
-                        .child(if w.gave_up {
-                            div().text_color(red()).child("VIGIA PARADO")
-                        } else {
-                            div().flex().gap(px(6.)).child(div().text_color(t.ok).child("◉")).child("CLAUDE VIGIANDO")
-                        })
-                        .child(div().flex_1())
-                        .child(div().font_family(t.mono.clone()).child(format!("agente mr-{proj}-{}", m.iid))),
-                )
-                .child(
                     div()
                         .flex()
-                        .gap(px(4.))
-                        .child(div().text_color(pc).child(pipe))
-                        .child(format!("· {} thread{s} respondida{s} · {rev}", w.threads.len())),
+                        .gap(px(10.))
+                        .items_center()
+                        .child(crate::agents_view::portrait(t, crate::mergeavel::portrait(p), p, 40.))
+                        .child(div().font_weight(FontWeight::MEDIUM).child("Mergeável"))
+                        .child(div().text_color(crate::agents_view::pose_color(t, p)).child(format!("· {}", p.word())))
+                        .child(div().flex_1())
+                        .child(button(t, "mr-agent", "Abrir em Agentes", false).on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(Event::OpenAgent(key.clone()));
+                        }))),
                 )
-                .when(!w.log.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .font_family(t.mono.clone())
-                            .text_size(px(12.))
-                            .text_color(t.muted)
-                            .children(w.log.iter().map(|l| div().child(l.clone()))),
-                    )
-                })
-                .child(div().text_size(px(12.)).text_color(if w.gave_up { red() } else { t.muted }).child(if w.gave_up {
-                    "O mesmo job falhou 3 vezes seguidas: parei de mandar ao Claude. O botão do /pipe continua aí."
-                } else {
-                    "Pipe que falha, thread nova e a revisão depois do verde vão sozinhos ao Claude, que corrige, faz push e responde na thread sem pedir confirmação."
-                })),
+                .children(rows)
+                .child(div().text_size(px(12.)).text_color(t.muted).child(
+                    "O Mergeável trabalha numa pasta só dele: corrige, testa e commita; o Maestro faz o push e posta as respostas. Seu Claude da feature não recebe nada.",
+                )),
         )
     }
 
@@ -526,7 +523,7 @@ impl MrTab {
                     })
                     .when(m.closed, |d| d.child(div().text_color(t.muted).child("Fechado sem merge."))),
             )
-            .children(self.watch_card(m))
+            .children(self.watch_card(m, cx))
             .child(
                 self.card()
                     .child(self.h4("Pipeline"))

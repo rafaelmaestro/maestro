@@ -3,6 +3,7 @@ use gpui_kit::{prelude::FluentBuilder, *};
 use std::time::Duration;
 
 use crate::{
+    agents_view::{self, AgentsView},
     ask::{AskEvent, AskView, KEvent, KcmdView},
     audit_view::{self, AuditView},
     card_tab::{self, CardTab},
@@ -82,18 +83,9 @@ pub struct Shell {
     /// o modo MRs (inbox, MR e revisor)
     mrs: Option<Entity<MrsView>>,
     in_mrs: bool,
-    /// o vigia dos seus MRs de features do Maestro
-    watch: crate::mr_watch::State,
-    /// achados do revisor que não chegaram ao Claude (ele estava esperando você): vão na próxima volta
-    watch_searched: std::collections::HashSet<String>,
-    watch_later: Vec<(
-        crate::mrs::Row,
-        std::path::PathBuf,
-        std::path::PathBuf,
-        crate::mr_watch::Ev,
-    )>,
-    /// panes do Claude (pela worktree) com um envio no ar: um prompt por vez, sem texto embaralhado
-    watch_busy: std::collections::HashSet<std::path::PathBuf>,
+    /// o modo Agentes; nasce com o app porque o motor roda a cada volta do polling
+    agents: Entity<AgentsView>,
+    in_agents: bool,
     /// o modo News (daily.dev); nasce com o app para a contagem e o Resumo do dia
     news: Entity<NewsView>,
     in_news: bool,
@@ -174,6 +166,15 @@ const DB_HINTS: &[(&str, &str, bool)] = &[
     ("Ctrl+Shift+D", "ligar de qualquer tela", true),
 ];
 
+const AGENT_HINTS: &[(&str, &str, bool)] = &[
+    ("Alt+9", "Agentes", true),
+    ("clique", "detalhe do agente", true),
+    (
+        "Ver no terminal",
+        "abre a sessão dele; enquanto aberta, ele espera",
+        true,
+    ),
+];
 const PRC_HINTS: &[(&str, &str, bool)] = &[
     ("Alt+8", "PRCs", true),
     ("h l", "coluna", true),
@@ -326,6 +327,39 @@ impl Shell {
         )
         .detach();
         let prc_herdr = sidebar.as_ref().map(|s| s.read(cx).herdr());
+        let agents = cx.new(|cx| AgentsView::new(theme.clone(), prc_herdr.clone(), cx));
+        cx.subscribe(
+            &agents,
+            |this: &mut Self, _, e: &agents_view::Event, cx| match e {
+                agents_view::Event::Toast(t) => this.toast(t.clone(), cx),
+                agents_view::Event::Changed => this.sync_agent_attention(cx),
+                agents_view::Event::Notify(key, ask, title, text) => {
+                    if !*ask {
+                        this.toast(format!("{title}: pronto para o merge"), cx);
+                    }
+                    this.sync_agent_attention(cx);
+                    if this.in_agents {
+                        return;
+                    }
+                    let portrait = this.agents.read(cx).portrait_of(key);
+                    this.notify_note(
+                        mascot::Note {
+                            pane: format!("agent:{key}"),
+                            kind: if *ask {
+                                mascot::Kind::Ask
+                            } else {
+                                mascot::Kind::Done
+                            },
+                            branch: title.clone(),
+                            text: text.clone(),
+                            portrait,
+                        },
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
         let prc = cx.new(|cx| PrcView::new(theme.clone(), prc_herdr, cx));
         cx.subscribe(
             &prc,
@@ -515,10 +549,8 @@ impl Shell {
             brief: false,
             mrs: None,
             in_mrs: false,
-            watch: crate::mr_watch::State::load(),
-            watch_searched: std::collections::HashSet::new(),
-            watch_later: Vec::new(),
-            watch_busy: Default::default(),
+            agents,
+            in_agents: false,
             audit: None,
             in_audit: false,
             want_audit: false,
@@ -564,6 +596,7 @@ impl Shell {
                 "6" => Cmd::AttentionMenu,
                 "7" => Cmd::Vault(crate::palette_cmd::VaultGo::NewNote),
                 "8" => Cmd::Prc,
+                "9" => Cmd::Agents(None),
                 _ => return,
             };
             cx.stop_propagation();
@@ -653,6 +686,7 @@ impl Shell {
         self.in_news = false;
         self.in_db = false;
         self.in_prc = false;
+        self.in_agents = false;
         self.in_vault = false;
         self.in_mrs = false;
         self.in_audit = false;
@@ -1575,6 +1609,7 @@ impl Shell {
                         cx.notify();
                     }
                 }
+                review::Event::OpenAgent(k) => this.run(Cmd::Agents(Some(k.clone())), window, cx),
                 review::Event::MrOpenedIid(iid) => {
                     let (root, owner) = (r.read(cx).root.clone(), r.read(cx).owner.clone());
                     // o prefixo [repo] das sub-tasks é o nome do repo, não o da worktree
@@ -1620,7 +1655,10 @@ impl Shell {
                 mrs_view::Event::Notify(text, key) => {
                     this.notify_mr(text.clone(), key.clone(), window, cx)
                 }
-                mrs_view::Event::Mine(me, rows) => this.watch_mrs(me.clone(), rows.clone(), cx),
+                mrs_view::Event::Mine(me, rows) => {
+                    let (me, rows) = (me.clone(), rows.clone());
+                    this.agents.update(cx, |a, cx| a.tick(me, rows, cx));
+                }
             },
         )
         .detach();
@@ -1771,6 +1809,7 @@ impl Shell {
                     this.in_news = false;
                     this.in_db = false;
                     this.in_prc = false;
+                    this.in_agents = false;
                     if let Some(s) = &this.sidebar {
                         s.read(cx).focus(p.clone());
                     }
@@ -1953,239 +1992,18 @@ impl Shell {
         .detach();
     }
 
-    /// O vigia: dos seus MRs abertos, os de features do Maestro; o que mudou vai ao Claude da feature.
-    fn watch_mrs(&mut self, me: String, rows: Vec<crate::mrs::Row>, cx: &mut Context<Self>) {
-        use crate::mr_watch;
-        self.watch
-            .keep(&rows.iter().map(crate::mrs::Row::key).collect::<Vec<_>>());
-        for (row, root, owner, ev) in std::mem::take(&mut self.watch_later) {
-            self.watch_send(row, root, owner, ev, cx);
-        }
-        let cwds: Vec<std::path::PathBuf> = self
-            .sidebar
-            .as_ref()
-            .map(|s| {
-                s.read(cx)
-                    .agents
-                    .iter()
-                    .map(|a| a.cwd.clone().into())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let known = self.watch.panes.clone();
-        // ponytail: cada MR sem dono procura nos transcripts uma vez por execução; Claude que abrir depois não é achado até reiniciar
-        let search: Vec<crate::mrs::Row> = rows
-            .iter()
-            .filter(|r| !known.contains_key(&r.key()) && self.watch_searched.insert(r.key()))
-            .cloned()
-            .collect();
-        cx.spawn(async move |this, cx| {
-            let (owned, found) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut owned = mr_watch::owners(&rows);
-                    let free: Vec<_> = search
-                        .into_iter()
-                        .filter(|r| !owned.iter().any(|(o, _, _)| o.key() == r.key()))
-                        .collect();
-                    let found = mr_watch::openers(&free, &cwds);
-                    for r in &rows {
-                        let cwd = known
-                            .get(&r.key())
-                            .or_else(|| found.iter().find(|(k, _)| *k == r.key()).map(|(_, c)| c));
-                        if let Some(c) =
-                            cwd.filter(|_| !owned.iter().any(|(o, _, _)| o.key() == r.key()))
-                        {
-                            owned.push((r.clone(), c.clone(), c.clone()));
-                        }
-                    }
-                    (owned, found)
-                })
-                .await;
-            let _ = this.update(cx, |this, _| this.watch.panes.extend(found));
-            let mut all_read = true;
-            let owned_keys: Vec<(String, std::path::PathBuf, u64)> = owned
-                .iter()
-                .map(|(r, _, owner)| (r.key(), owner.clone(), r.iid))
-                .collect();
-            for (row, root, owner) in owned {
-                let r = row.clone();
-                let Ok((detail, jobs, disc)) = cx
-                    .background_executor()
-                    .spawn(async move { mr_watch::fetch(&r) })
-                    .await
-                else {
-                    all_read = false;
-                    continue;
-                };
-                // os bots de IA e o aviso ao time só vêm com o MR fora do draft; pipe verde basta
-                if detail["draft"] == true && crate::mrs::ci_of(&detail) == crate::mr::Status::Ok {
-                    let r = row.clone();
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { mr_watch::undraft(&r) })
-                        .await;
-                    let name = format!("{} !{}", row.proj(), row.iid);
-                    let _ = this.update(cx, |this, cx| match res {
-                        Ok(true) => {
-                            this.toast(format!("Vigia: pipe verde, {name} saiu do draft"), cx)
-                        }
-                        Ok(false) => {}
-                        Err(e) => this.toast(format!("Vigia: não tirei {name} do draft: {e}"), cx),
-                    });
-                }
-                let alive = this.update(cx, |this, cx| {
-                    for ev in this.watch.events(&row.key(), &detail, &jobs, &disc, &me) {
-                        this.watch_send(row.clone(), root.clone(), owner.clone(), ev, cx);
-                    }
-                });
-                if alive.is_err() {
-                    return;
-                }
-            }
-            let _ = this.update(cx, |this, cx| {
-                // ponytail: um MR que não deu para ler na primeira volta ficaria sem base; espera a próxima
-                if all_read {
-                    this.watch.ready();
-                }
-                this.watch.save();
-                let gave: std::collections::HashMap<_, _> = owned_keys
-                    .iter()
-                    .filter(|(k, _, _)| this.watch.get(k).is_some_and(|w| w.gave_up))
-                    .map(|(_, owner, iid)| (owner.clone(), *iid))
-                    .collect();
-                if let Some(s) = this.sidebar.clone() {
-                    s.update(cx, |s, cx| {
-                        if s.gave_up != gave {
-                            s.gave_up = gave;
-                            cx.notify();
-                        }
-                    });
+    /// A Fila vê os agentes que precisam de você ou ficaram prontos.
+    fn sync_agent_attention(&mut self, cx: &mut Context<Self>) {
+        let att = self.agents.read(cx).attention();
+        if let Some(s) = &self.sidebar {
+            s.update(cx, |s, cx| {
+                if s.agent_att != att {
+                    s.agent_att = att;
+                    cx.notify();
                 }
             });
-        })
-        .detach();
-    }
-
-    fn watch_send(
-        &mut self,
-        row: crate::mrs::Row,
-        root: std::path::PathBuf,
-        owner: std::path::PathBuf,
-        ev: crate::mr_watch::Ev,
-        cx: &mut Context<Self>,
-    ) {
-        use crate::mr_watch::{self, Ev};
-        let key = row.key();
-        let name = format!("{} !{}", row.proj(), row.iid);
-        if let Ev::GaveUp { job, .. } = &ev {
-            self.watch.commit(&key, &ev);
-            self.watch.save();
-            return self.toast(
-                format!("Vigia parou de tentar o pipe de {name}: {job} falhou 3 vezes seguidas"),
-                cx,
-            );
         }
-        let Some(s) = self.sidebar.clone() else {
-            return;
-        };
-        let loose = self.watch.panes.get(&key) == Some(&owner);
-        let agent = mr_watch::pane_for(&s.read(cx).agents, &owner, loose)
-            .map(|a| (a.pane_id.clone(), a.agent_status));
-        // sem Claude da feature, esperando você (pergunta, permissão) ou com outro envio no ar para o mesmo pane:
-        // nada é marcado e a próxima volta tenta de novo (achados, que não se recalculam, esperam em `watch_later`)
-        let ready = agent.filter(|a| a.1 != Status::Blocked);
-        let Some((pane, _)) = ready.filter(|_| !self.watch_busy.contains(&owner)) else {
-            if matches!(ev, Ev::Findings(_)) {
-                self.watch_later.push((row, root, owner, ev));
-            }
-            return;
-        };
-        if ev == Ev::Review {
-            self.watch.commit(&key, &ev);
-            self.watch.save();
-            self.toast(format!("Vigia: pipe verde em {name}, revisor rodando"), cx);
-            return cx
-                .spawn(async move |this, cx| {
-                    let r = row.clone();
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { mr_watch::review(&r) })
-                        .await;
-                    let _ = this.update(cx, |this, cx| match res {
-                        Ok((f, cost)) if f.is_empty() => {
-                            this.watch.commit(&key, &Ev::Findings(f));
-                            this.watch.save();
-                            this.toast(
-                                format!("Vigia: revisor sem achados em {name} (US$ {cost:.2})"),
-                                cx,
-                            );
-                        }
-                        Ok((f, _)) => this.watch_send(row, root, owner, Ev::Findings(f), cx),
-                        Err(e) => this.toast(format!("Vigia: o revisor falhou em {name}: {e}"), cx),
-                    });
-                })
-                .detach();
-        }
-        let Some(text) = mr_watch::prompt(&row, &ev) else {
-            return;
-        };
-        let text = review::for_repo(&text, &root, &owner);
-        let herdr = s.read(cx).herdr();
-        let what = match &ev {
-            Ev::Pipe { job, .. } => format!("corrigindo o pipe ({job})"),
-            Ev::Threads { list, .. } => format!(
-                "{} thread{} para responder",
-                list.len(),
-                if list.len() == 1 { "" } else { "s" }
-            ),
-            Ev::Findings(f) => format!(
-                "{} achado{} do revisor",
-                f.len(),
-                if f.len() == 1 { "" } else { "s" }
-            ),
-            _ => String::new(),
-        };
-        self.watch_busy.insert(owner.clone());
-        cx.spawn(async move |this, cx| {
-            let r = cx
-                .background_executor()
-                .spawn(async move {
-                    herdr.call(
-                        "agent.prompt",
-                        serde_json::json!({ "target": pane, "text": text }),
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.watch_busy.remove(&owner);
-                match r {
-                    Ok(_) => {
-                        if let (Ev::Threads { list, .. }, Some(inv)) =
-                            (&ev, feature::find_by_path(&owner))
-                        {
-                            let sent = feature::state_lines(&inv.id, "sent");
-                            for t in list.iter().filter(|t| !sent.contains(&t.note.to_string())) {
-                                feature::add_state_line(&inv.id, "sent", &t.note.to_string());
-                            }
-                        }
-                        this.watch.commit(&key, &ev);
-                        this.watch.save();
-                        this.toast(
-                            format!("Vigia: {name} → {} · {what}", mr_watch::agent(&row)),
-                            cx,
-                        );
-                    }
-                    Err(e) => {
-                        if matches!(ev, Ev::Findings(_)) {
-                            this.watch_later.push((row, root, owner, ev));
-                        }
-                        this.toast(format!("Vigia: o Claude não recebeu ({name}): {e}"), cx)
-                    }
-                }
-            });
-        })
-        .detach();
+        cx.notify();
     }
 
     /// O pane do Claude que roda na worktree `root`.
@@ -2586,7 +2404,7 @@ impl Shell {
                     Go::Pane(p) | Go::Mr(p, _) | Go::Review(p, _) | Go::Compare(p) => {
                         Some(p.clone())
                     }
-                    Go::Audit => None,
+                    Go::Audit | Go::Agent(_) => None,
                 };
                 if pane.is_some() {
                     self.leave_modes();
@@ -2594,6 +2412,7 @@ impl Shell {
                 focus(pane, cx);
                 match go {
                     Go::Audit => return self.run(Cmd::Audit(false), window, cx),
+                    Go::Agent(k) => return self.run(Cmd::Agents(Some(k)), window, cx),
                     Go::Pane(_) => {}
                     Go::Mr(_, wt) => {
                         self.open_review_at(wt, None, window, cx);
@@ -2771,6 +2590,7 @@ impl Shell {
                 self.in_news = false;
                 self.in_db = false;
                 self.in_prc = false;
+                self.in_agents = false;
                 self.in_mrs = false;
                 self.in_audit = false;
                 window.focus(&self.terminal.read(cx).focus_handle(), cx);
@@ -2800,6 +2620,7 @@ impl Shell {
                 self.in_news = false;
                 self.in_db = false;
                 self.in_prc = false;
+                self.in_agents = false;
                 self.in_mrs = false;
                 self.in_audit = false;
             }
@@ -2810,10 +2631,12 @@ impl Shell {
                     a.update(cx, |a, cx| a.new_audit(true, cx));
                 }
                 self.in_audit = true;
+                self.in_agents = false;
                 self.in_vault = false;
                 self.in_news = false;
                 self.in_db = false;
                 self.in_prc = false;
+                self.in_agents = false;
                 self.in_mrs = false;
                 let f = a.read(cx).focus_handle();
                 window.focus(&f, cx);
@@ -2825,10 +2648,12 @@ impl Shell {
             Cmd::Mrs | Cmd::MrReview => {
                 let m = self.mrs_view(window, cx);
                 self.in_mrs = true;
+                self.in_agents = false;
                 self.in_vault = false;
                 self.in_news = false;
                 self.in_db = false;
                 self.in_prc = false;
+                self.in_agents = false;
                 self.in_audit = false;
                 if cmd == Cmd::MrReview {
                     m.update(cx, |m, cx| m.start_review(cx));
@@ -2852,9 +2677,11 @@ impl Shell {
                     _ => v.go(&to, repo, cx),
                 });
                 self.in_vault = true;
+                self.in_agents = false;
                 self.in_news = false;
                 self.in_db = false;
                 self.in_prc = false;
+                self.in_agents = false;
                 self.in_mrs = false;
                 self.in_audit = false;
                 let f = v.read(cx).focus_target(cx);
@@ -2864,8 +2691,24 @@ impl Shell {
                 }
                 return cx.notify();
             }
+            Cmd::Agents(key) => {
+                self.in_agents = true;
+                self.in_prc = false;
+                self.in_db = false;
+                self.in_news = false;
+                self.in_vault = false;
+                self.in_mrs = false;
+                self.in_audit = false;
+                if let Some(k) = key {
+                    self.agents.update(cx, |a, cx| a.select(&k, cx));
+                }
+                let f = self.agents.read(cx).focus_handle();
+                window.focus(&f, cx);
+                return cx.notify();
+            }
             Cmd::Prc => {
                 self.in_prc = true;
+                self.in_agents = false;
                 self.in_db = false;
                 self.in_news = false;
                 self.in_vault = false;
@@ -2882,6 +2725,7 @@ impl Shell {
             }
             Cmd::Db => {
                 self.in_db = true;
+                self.in_agents = false;
                 self.in_news = false;
                 self.in_vault = false;
                 self.in_mrs = false;
@@ -2936,8 +2780,10 @@ impl Shell {
             Cmd::News => {
                 self.brief = false;
                 self.in_news = true;
+                self.in_agents = false;
                 self.in_db = false;
                 self.in_prc = false;
+                self.in_agents = false;
                 self.in_vault = false;
                 self.in_mrs = false;
                 self.in_audit = false;
@@ -3304,7 +3150,9 @@ impl Shell {
                                 && !self.in_news
                                 && !self.in_db
                                 && !self.in_prc
-                                && !self.in_prc,
+                                && !self.in_agents
+                                && !self.in_prc
+                                && !self.in_agents,
                             (blocked > 0).then(|| format!("{blocked} !")),
                         )
                         .id("m-feat")
@@ -3327,6 +3175,34 @@ impl Shell {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, w, cx| this.run(Cmd::Mrs, w, cx))),
                     )
+                    .child({
+                        let n = self.agents.read(cx).waiting();
+                        div()
+                            .id("m-agents")
+                            .flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .px(px(10.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .text_color(if self.in_agents { t.fg } else { t.muted })
+                            .when(self.in_agents, |d| d.bg(t.raise))
+                            .child("Agentes")
+                            .when(n > 0, |d| {
+                                d.child(
+                                    div()
+                                        .font_family(t.mono.clone())
+                                        .text_size(px(12.))
+                                        .text_color(t.orange)
+                                        .child(n.to_string()),
+                                )
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.run(Cmd::Agents(None), w, cx)),
+                            )
+                    })
                     .child({
                         let n = self.tunnels.read(cx).up();
                         div()
@@ -3580,6 +3456,7 @@ impl Shell {
             && !self.in_news
             && !self.in_db
             && !self.in_prc
+            && !self.in_agents
         {
             bar = bar.child(
                 side.id("run-task")
@@ -3731,7 +3608,9 @@ impl Shell {
     /// As dicas da tela atual (o `HINTS[S.mode]` do protótipo).
     fn screen_hints(&self, cx: &App) -> &'static [(&'static str, &'static str, bool)] {
         let mr_open = self.mrs.as_ref().is_some_and(|m| m.read(cx).in_mr());
-        if self.in_prc {
+        if self.in_agents {
+            AGENT_HINTS
+        } else if self.in_prc {
             PRC_HINTS
         } else if self.in_db {
             DB_HINTS
@@ -4389,6 +4268,7 @@ impl Render for Shell {
                                     && !self.in_news
                                     && !self.in_db
                                     && !self.in_prc
+                                    && !self.in_agents
                             })
                             .map(|s| {
                                 div()
@@ -4405,13 +4285,17 @@ impl Render for Shell {
                     .when_some(self.in_news.then(|| self.news.clone()), |d, n| d.child(n))
                     .when_some(self.in_db.then(|| self.tunnels.clone()), |d, n| d.child(n))
                     .when_some(self.in_prc.then(|| self.prc.clone()), |d, n| d.child(n))
+                    .when_some(self.in_agents.then(|| self.agents.clone()), |d, n| {
+                        d.child(n)
+                    })
                     .when(
                         !self.in_vault
                             && !self.in_mrs
                             && !self.in_audit
                             && !self.in_news
                             && !self.in_db
-                            && !self.in_prc,
+                            && !self.in_prc
+                            && !self.in_agents,
                         |d| {
                             d.child(
                                 div()
@@ -4437,6 +4321,7 @@ impl Render for Shell {
                                     && !self.in_news
                                     && !self.in_db
                                     && !self.in_prc
+                                    && !self.in_agents
                             })
                             .map(|r| {
                                 let strip = self.repo_strip(cx);
@@ -4618,11 +4503,14 @@ impl Render for Shell {
                         .right(px(22.))
                         .bottom(px(58.))
                         .occlude()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.dismiss_mascot(cx);
+                            if let Some(k) = pane.strip_prefix("agent:") {
+                                return this.run(Cmd::Agents(Some(k.to_string())), w, cx);
+                            }
                             if let Some(s) = &this.sidebar {
                                 s.read(cx).focus(pane.clone());
                             }
-                            this.dismiss_mascot(cx);
                         }))
                         .child(mascot::view(
                             &t,
