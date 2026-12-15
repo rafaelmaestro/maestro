@@ -68,6 +68,8 @@ pub struct Shell {
     want_merged: Option<(std::path::PathBuf, u64, String)>,
     /// "⎇ repo · N" da lateral: a revisão daquela worktree
     want_review_at: Option<std::path::PathBuf>,
+    /// "Ver relatório" do Nitzsche: abre a gaveta no modo MRs no próximo render
+    want_report: Option<(String, crate::mrs::Report, String, f64)>,
     /// a pílula da pilha na lateral: o diálogo abre no próximo render
     want_stack: Option<(std::path::PathBuf, feature::Stack)>,
     /// o × do card da lateral
@@ -332,14 +334,24 @@ impl Shell {
             &agents,
             |this: &mut Self, _, e: &agents_view::Event, cx| match e {
                 agents_view::Event::Toast(t) => this.toast(t.clone(), cx),
-                agents_view::Event::Changed => this.sync_agent_attention(cx),
+                agents_view::Event::Changed => {
+                    this.sync_agent_attention(cx);
+                    let nz = this.agents.read(cx).reviewers();
+                    if let Some(m) = &this.mrs {
+                        m.update(cx, |m, cx| m.set_reviewers(nz, cx));
+                    }
+                }
                 agents_view::Event::ShowTerminal => {
                     this.leave_modes();
                     cx.notify();
                 }
+                agents_view::Event::Report(k, r, sha, cost) => {
+                    this.want_report = Some((k.clone(), r.clone(), sha.clone(), *cost));
+                    cx.notify();
+                }
                 agents_view::Event::Notify(key, ask, title, text) => {
                     if !*ask {
-                        this.toast(format!("{title}: pronto para o merge"), cx);
+                        this.toast(format!("{title}: {text}"), cx);
                     }
                     this.sync_agent_attention(cx);
                     if this.in_agents {
@@ -535,6 +547,7 @@ impl Shell {
             want_review: None,
             want_merged: None,
             want_review_at: None,
+            want_report: None,
             want_stack: None,
             want_remove: None,
             mq: Vec::new(),
@@ -4155,6 +4168,12 @@ impl Render for Shell {
         if let Some(p) = self.want_review_at.take() {
             self.leave_modes();
             self.open_review_at(p, None, window, cx);
+        }
+        if let Some((k, r, sha, cost)) = self.want_report.take() {
+            self.run(Cmd::Mrs, window, cx);
+            if let Some(m) = &self.mrs {
+                m.update(cx, |m, cx| m.show_report(&k, r, sha, cost, cx));
+            }
         }
         if self.confirm.is_none()
             && let Some((wt, st)) = self.want_stack.take()

@@ -140,6 +140,8 @@ pub struct MrsView {
     poses: HashMap<String, crate::agents::Pose>,
     /// o Nitzsche de cada MR de "Para revisar": chave do estado, pose e veredito
     nz: HashMap<String, (String, crate::agents::Pose, String)>,
+    /// relatório salvo do Nitzsche na gaveta: (`path!iid`, sha revisada) para os rascunhos caírem nas linhas certas
+    report_sha: Option<(String, String)>,
 }
 
 impl EventEmitter<Event> for MrsView {}
@@ -287,6 +289,7 @@ impl MrsView {
             _poll: poll,
             poses: agent_poses(),
             nz: reviewer_poses(),
+            report_sha: None,
         }
     }
 
@@ -365,7 +368,6 @@ impl MrsView {
                 this.me = me;
                 this.seen = std::fs::read_to_string(mrs::seen_file()).unwrap_or_default();
                 this.poses = agent_poses();
-                this.nz = reviewer_poses();
                 this.lists = lists.map(Some);
                 if let Some(v) = fresh_review {
                     let n = this.notify.new_mrs(&v);
@@ -1086,6 +1088,56 @@ impl MrsView {
         cx.notify();
     }
 
+    /// O veredito do Nitzsche de cada MR, ao vivo (o estado em disco não sabe quem está rodando).
+    pub fn set_reviewers(
+        &mut self,
+        nz: HashMap<String, (String, crate::agents::Pose, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nz != nz {
+            self.nz = nz;
+            cx.notify();
+        }
+    }
+
+    /// "Ver relatório" do Nitzsche: o relatório salvo na gaveta, sem rodar de novo.
+    pub fn show_report(
+        &mut self,
+        key: &str,
+        mut rep: mrs::Report,
+        sha: String,
+        cost: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let row = self
+            .lists
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .find(|r| r.key() == key)
+            .cloned();
+        let Some(row) = row else {
+            return cx.emit(Event::Toast("O MR não está mais na inbox".into()));
+        };
+        let f = std::mem::take(&mut rep.findings)
+            .into_iter()
+            .map(|x| {
+                let on = !x.outside;
+                (x, on)
+            })
+            .collect();
+        self.report_sha = Some((key.to_string(), sha));
+        self.drawer = Some(Drawer {
+            row,
+            phase: Phase::Done(f, cost, rep),
+            incremental: false,
+            pid: None,
+            ci_warn: None,
+        });
+        cx.notify();
+    }
+
     pub fn start_review(&mut self, cx: &mut Context<Self>) {
         let row = match &self.open {
             Some((r, _)) => Some(r.clone()),
@@ -1232,7 +1284,10 @@ impl MrsView {
             self.head()
         } else {
             self.open_row(row.clone(), cx);
-            row.sha.clone()
+            self.report_sha
+                .take()
+                .filter(|(k, _)| *k == row.key())
+                .map_or_else(|| row.sha.clone(), |(_, s)| s)
         };
         let list = self.drafts.entry(row.key()).or_default();
         for (x, on) in f.into_iter().filter(|x| x.1) {

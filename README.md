@@ -71,13 +71,14 @@ O Maestro não tem editor próprio: ele abre o que você já usa.
 ### Nitzsche, o revisor automático
 
 - **Um agente por MR:** com a revisão automática ligada, o Nitzsche cuida de cada MR em que você é reviewer e dos do seu grupo, no modo Agentes, ao lado do Mergeável. Cada revisão roda o revisor Claude por dimensão (correção, segurança, contrato e dados, descrição × diff, injeção no texto do MR), só com ferramentas de leitura, os outros repos locais e a base de conhecimento.
-- **Para revisar:** cada linha mostra o retrato e o veredito (na fila, revisando, comentou, aprovou, revise você). O clique abre o detalhe no modo Agentes, com Diff, Contexto, Comentários e Aprovação. **Revisar agora** roda já, mesmo em draft ou com o CI vermelho; **Pular** segura o MR até o próximo commit; **Pausar** segura o agente.
-- **Revise você:** quando o gate segura a aprovação, o MR vai para *Precisa de você* com o motivo, e sai quando você revisa ou pula.
+- **Para revisar:** cada linha mostra o retrato e o veredito (na fila, revisando, comentou, aprovou, revise você). O clique abre o detalhe no modo Agentes, com Diff, Contexto, Comentários e Aprovação. **Revisar agora** roda já, mesmo em draft, com o CI vermelho ou com o Nitzsche pausado; **Pular** segura o MR até o próximo commit; **Pausar** segura o agente daquele MR; **Ver relatório** abre na gaveta os checks, as afirmações conferidas e os achados da última revisão.
+- **Pausar o Nitzsche:** a barra do topo do modo Agentes mostra quantos ele está revisando e o gasto do dia. Pausado, nenhum MR é revisado nem aprovado sozinho, e cada um guarda a memória: ao retomar, ele não revisa de novo o que já revisou.
+- **Revise você:** quando o gate segura a aprovação, o MR vai para *Precisa de você* com o motivo, e sai quando você revisa ou pula. *Pediu mudanças*, *pedi para resolverem as threads* e *tirei minha aprovação* também avisam.
 - **Comentários:** só o que o autor precisa resolver vira comentário, deduplicado contra o que o time já comentou. A descrição nunca vira comentário. Enquanto revisa, o MR ganha um 👀.
 - **Quem aprova é o Maestro, não o modelo:** o veredito só propõe. A aprovação sai quando todos os checks passam, não há achado grave nem thread aberta, toda afirmação crítica foi confirmada, o pipeline está verde, o MR está fora do draft e sem commit novo, e você segue o autor. Commit novo que não passa de novo tira a aprovação.
 - **Re-revisão:** depois de aprovar ou pedir mudanças, a próxima revisão olha só o delta.
 - **Banco de produção só leitura:** quando o MR afirma algo sobre os dados, o revisor confere pelas conexões do `dbx` marcadas como só leitura, com um hook que barra qualquer SQL que não seja leitura. Sem acesso ao banco, a afirmação crítica segura a aprovação e o motivo aparece no detalhe.
-- **Configuração** em `~/.config/maestro/ai-review.json`: `enabled`, `auto_comment`, `never_approve` (prefixos de repo que nunca aprovam sozinhos), `read_only_connections` e `author_only_in` (autor → prefixos de path fora dos quais o MR dele não ganha Nitzsche). O gasto conta no teto do dia dos agentes.
+- **Configuração** em `~/.config/maestro/ai-review.json`: `enabled` (o Pausar o Nitzsche), `auto_comment`, `never_approve` (prefixos de repo que nunca aprovam sozinhos), `read_only_connections` e `author_only_in` (autor → prefixos de path fora dos quais o MR dele não ganha Nitzsche). O gasto conta no teto do dia dos agentes.
 
 ### Bancos (túneis)
 

@@ -325,6 +325,14 @@ pub trait Kind: Send + Sync {
     fn active(&self) -> bool {
         true
     }
+    /// Lê os itens mas não roda (o "Pausar o Nitzsche").
+    fn paused(&self) -> bool {
+        false
+    }
+    /// Roda mesmo com o tipo parado ou pausado ("Revisar agora").
+    fn forced(&self, _i: &Inst) -> bool {
+        false
+    }
     /// Depois de toda execução, deu certo ou não (limpar o que o `workspace` deixou no MR).
     fn finished(&self, _inst: &Instance) {}
     /// Botões extras do detalhe.
@@ -429,6 +437,8 @@ pub struct State {
     pub spent: f64,
     /// teto do dia aumentado pelo usuário (no lugar do `MAESTRO_AGENTS_DAILY`)
     pub daily_cap: Option<f64>,
+    /// o gasto do dia por agente (a barra do Nitzsche)
+    pub spent_by: BTreeMap<String, f64>,
     pub insts: BTreeMap<String, Inst>,
 }
 
@@ -475,6 +485,8 @@ pub enum Event {
     NeedsUser(String),
     Ready(String),
     Gone(String),
+    /// um aviso que o tipo pediu no `publish` (`memo.notify`)
+    Notice(String, String),
 }
 
 /// Uma volta: instâncias e itens de cada tipo, contas de falha, prontas e sumidas. Bloqueia (rede).
@@ -660,6 +672,7 @@ pub fn due(
     if st.day != day {
         st.day = day;
         st.spent = 0.;
+        st.spent_by.clear();
     }
     if st.spent >= st.daily_cap.unwrap_or(lim.daily_usd) {
         return vec![];
@@ -961,6 +974,7 @@ pub fn settle(
         }
     }
     st.spent += o.cost;
+    *st.spent_by.entry(kind.def().name.clone()).or_default() += o.cost;
     (events, publish)
 }
 
@@ -970,22 +984,24 @@ pub fn conclude(st: &mut State, key: &str, p: ToPublish, lines: Vec<String>) -> 
         return vec![];
     };
     let mut memo = p.memo;
+    let mut events = vec![];
     if let Some(m) = memo.as_object_mut() {
         m.remove("sent");
+        if let Some(Value::String(n)) = m.remove("notify") {
+            events.push(Event::Notice(key.into(), n));
+        }
     }
     e.memo = memo;
     e.log(format!("execução terminou · {}", p.cost));
     for l in lines {
         e.log(l);
     }
-    match p.out.ask {
-        Some(a) => {
-            e.ask = Some(a);
-            e.last_sent.clear();
-            vec![Event::NeedsUser(key.into())]
-        }
-        None => vec![],
+    if let Some(a) = p.out.ask {
+        e.ask = Some(a);
+        e.last_sent.clear();
+        events.push(Event::NeedsUser(key.into()));
     }
+    events
 }
 
 /// O fim inteiro de uma vez (testes e uso sem estado compartilhado).
@@ -1222,6 +1238,7 @@ mod tests {
         fn publish(&self, _: &Instance, _: &Path, out: &Output, memo: &mut Value) -> Vec<String> {
             if memo["sent"] == json!(["review"]) {
                 memo["reviewed"] = json!(true);
+                memo["notify"] = json!("revisei");
             }
             out.replies
                 .iter()
@@ -1290,8 +1307,10 @@ mod tests {
             Path::new("/tmp"),
             ok("```maestro\n{\"replies\":[{\"thread\":\"t\",\"body\":\"b\"}]}\n```"),
         );
-        assert!(ev.is_empty());
+        assert_eq!(ev, vec![Event::Notice("f:g/p!1".into(), "revisei".into())]);
+        assert_eq!(st.spent_by["f"], 0.5);
         let i = &st.insts["f:g/p!1"];
+        assert!(i.memo.get("notify").is_none());
         assert_eq!((i.session.as_deref(), i.cost), (Some("s1"), 0.5));
         assert!(i.history.iter().any(|h| h.1 == "respondi t"));
         refresh(&k, &mut st, &none);

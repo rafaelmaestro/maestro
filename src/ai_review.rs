@@ -48,12 +48,30 @@ impl Config {
             .is_some_and(|ps| !ps.iter().any(|p| path.starts_with(p.as_str())))
     }
 
+    /// Liga ou desliga sem reescrever o resto do arquivo (campos que esta versão não conhece ficam).
+    pub fn set_enabled(on: bool) -> Result<(), String> {
+        set_enabled_at(&config_path(), on)
+    }
+
     pub fn load() -> Config {
         std::fs::read_to_string(config_path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
+}
+
+fn set_enabled_at(p: &std::path::Path, on: bool) -> Result<(), String> {
+    let mut v: Value = match std::fs::read_to_string(p) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?,
+        Err(_) => json!({}),
+    };
+    v["enabled"] = json!(on);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    std::fs::write(p, serde_json::to_string_pretty(&v).unwrap_or_default())
+        .map_err(|e| e.to_string())
 }
 
 /// O servidor `dbx` do `~/.claude.json`, para o revisor subir só ele.
@@ -1382,6 +1400,24 @@ mod gate_tests {
             }),
             Action::Human(_)
         ));
+    }
+
+    #[test]
+    fn pausar_o_nitzsche_preserva_a_config() {
+        let p = std::env::temp_dir().join(format!("aicfg-{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"enabled":true,"never_approve":["x/"],"novo":1}"#).unwrap();
+        set_enabled_at(&p, false).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(
+            (v["enabled"].clone(), v["novo"].clone()),
+            (json!(false), json!(1))
+        );
+        std::fs::write(&p, "{quebrado").unwrap();
+        assert!(
+            set_enabled_at(&p, true).is_err(),
+            "não sobrescreve config inválida"
+        );
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]

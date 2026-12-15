@@ -28,6 +28,8 @@ pub enum Event {
     Changed,
     /// (chave da instância, pergunta ou pronto, título do aviso, texto)
     Notify(String, bool, String, String),
+    /// "Ver relatório" do Nitzsche: (`path!iid`, relatório, sha revisada, custo)
+    Report(String, crate::mrs::Report, String, f64),
 }
 
 /// O PNG de uma pose, decodificado uma vez por processo.
@@ -81,6 +83,8 @@ pub struct AgentsView {
     sel: Option<String>,
     seen: HashSet<String>,
     hist: bool,
+    /// a revisão automática ligada (`enabled` do `ai-review.json`): "Pausar o Nitzsche"
+    nz_on: bool,
     answer: Entity<TextField>,
     herdr: Option<Arc<Herdr>>,
     focus: FocusHandle,
@@ -126,6 +130,7 @@ impl AgentsView {
             sel: None,
             seen: HashSet::new(),
             hist: false,
+            nz_on: crate::ai_review::Config::load().enabled,
             answer,
             herdr,
             focus: cx.focus_handle(),
@@ -199,9 +204,10 @@ impl AgentsView {
 
     fn emit_events(&mut self, events: Vec<Ev>, cx: &mut Context<Self>) {
         for e in events {
-            let (key, ask) = match e {
-                Ev::NeedsUser(k) => (k, true),
-                Ev::Ready(k) => (k, false),
+            let (key, ask, notice) = match e {
+                Ev::NeedsUser(k) => (k, true, None),
+                Ev::Ready(k) => (k, false, None),
+                Ev::Notice(k, n) => (k, false, Some(n)),
                 Ev::Gone(_) => continue,
             };
             let Some(i) = self.snap.insts.get(&key) else {
@@ -219,7 +225,7 @@ impl AgentsView {
                     })
                     .unwrap_or_default()
             } else {
-                self.word(&key, i)
+                notice.unwrap_or_else(|| self.word(&key, i))
             };
             cx.emit(Event::Notify(
                 key.clone(),
@@ -241,6 +247,12 @@ impl AgentsView {
     ) {
         self.mergeavel.set_rows(&me, rows);
         self.nitzsche.set_rows(review);
+        self.nz_on = crate::ai_review::Config::load().enabled;
+        self.round(cx);
+    }
+
+    /// Lê os itens de todos e roda o que estiver devido (a volta do heartbeat, ou logo depois de uma execução).
+    fn round(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -299,16 +311,12 @@ impl AgentsView {
         .detach();
     }
 
-    /// As instâncias de tipos parados nesta volta (`Kind::active`): não rodam.
+    /// As instâncias de tipos parados nesta volta (`Kind::active`) ou pausados: não rodam.
     fn held(kinds: &[Arc<dyn Kind>], st: &State) -> Vec<String> {
-        let off: Vec<&str> = kinds
-            .iter()
-            .filter(|k| !k.active())
-            .map(|k| k.def().name.as_str())
-            .collect();
+        let off: Vec<&Arc<dyn Kind>> = kinds.iter().filter(|k| !k.active() || k.paused()).collect();
         st.insts
             .iter()
-            .filter(|(_, i)| off.contains(&i.agent.as_str()))
+            .filter(|(_, i)| off.iter().any(|k| k.def().name == i.agent && !k.forced(i)))
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -449,6 +457,8 @@ impl AgentsView {
                         cx.emit(Event::Toast(t));
                     }
                     this.emit_events(events, cx);
+                    // sem isto o card fica com os itens de antes da execução até a próxima volta
+                    this.round(cx);
                 });
             })
             .detach();
@@ -515,6 +525,108 @@ impl AgentsView {
             return self.open_web(cx);
         }
         self.kick(cx);
+    }
+
+    fn toggle_nitzsche(&mut self, cx: &mut Context<Self>) {
+        let on = !crate::ai_review::Config::load().enabled;
+        if let Err(e) = crate::ai_review::Config::set_enabled(on) {
+            return cx.emit(Event::Toast(format!("Não consegui gravar a config: {e}")));
+        }
+        self.nz_on = on;
+        cx.emit(Event::Toast(if on {
+            "Nitzsche retomado".into()
+        } else {
+            "Nitzsche pausado: nenhum MR é revisado sozinho".into()
+        }));
+        self.sync(cx);
+        self.kick(cx);
+    }
+
+    fn show_report(&mut self, cx: &mut Context<Self>) {
+        let Some(i) = self
+            .current()
+            .and_then(|k| self.snap.insts.get(&k).cloned())
+        else {
+            return;
+        };
+        let e: crate::ai_review::Entry = serde_json::from_value(i.memo.clone()).unwrap_or_default();
+        let Some(mut rep) = e.report else {
+            return cx.emit(Event::Toast("O Nitzsche ainda não revisou este MR".into()));
+        };
+        // só exibição: o veredito que virou aprovação de verdade nesta sha
+        if e.approved_sha.as_deref() == Some(e.sha.as_str()) {
+            rep.verdict = "approved".into();
+        }
+        cx.emit(Event::Report(i.info.key.clone(), rep, e.sha, i.cost));
+    }
+
+    /// O Nitzsche de cada MR (`path!iid`) para "Para revisar": chave do estado, pose e veredito.
+    pub fn reviewers(&self) -> HashMap<String, (String, Pose, String)> {
+        self.snap
+            .insts
+            .iter()
+            .filter(|(_, i)| i.agent == "nitzsche" && !i.info.key.is_empty())
+            .map(|(k, i)| {
+                (
+                    i.info.key.clone(),
+                    (k.clone(), self.pose(k, i), self.word(k, i)),
+                )
+            })
+            .collect()
+    }
+
+    /// A barra do topo: o Nitzsche ligado (quantos revisando, gasto do dia) ou pausado, e o botão.
+    fn nitzsche_bar(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme.clone();
+        let on = self.nz_on;
+        let revising = self
+            .running
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.starts_with("nitzsche:"))
+            .count();
+        let spent = (self.snap.day == agents::today())
+            .then(|| self.snap.spent_by.get("nitzsche").copied())
+            .flatten()
+            .unwrap_or_default();
+        let p = if on { Pose::Work } else { Pose::Sleep };
+        let pink = self
+            .kinds
+            .iter()
+            .find(|k| k.def().name == "nitzsche")
+            .and_then(|k| u32::from_str_radix(k.def().color.trim_start_matches('#'), 16).ok())
+            .map_or(t.accent, |c| rgb(c).into());
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(10.))
+            .mb(px(8.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if on { t.line } else { t.orange })
+            .text_size(px(13.))
+            .child(portrait(&t, crate::nitzsche::portrait(p), p, 22.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(pink).child("Nitzsche"))
+            .child(div().flex_1().min_w_0().truncate().text_color(t.muted).child(if on {
+                format!(
+                    "Revisa sozinho os MRs de Para revisar e do grupo · {revising} revisando · hoje {}",
+                    money(spent)
+                )
+            } else {
+                "Pausado: nenhum MR de Para revisar ou do grupo é revisado sozinho. A memória de cada um fica.".into()
+            }))
+            .child(
+                button(
+                    &t,
+                    "ag-nz",
+                    if on { "Pausar o Nitzsche" } else { "Retomar o Nitzsche" },
+                    !on,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_nitzsche(cx))),
+            )
     }
 
     /// Um botão extra do tipo ("Revisar agora", "Pular").
@@ -680,6 +792,10 @@ impl AgentsView {
 
     fn word(&self, key: &str, i: &Inst) -> String {
         let running = self.running.lock().unwrap().contains(key);
+        let forced = Self::kind(&self.kinds, &i.agent).is_some_and(|k| k.forced(i));
+        if i.agent == "nitzsche" && !self.nz_on && !running && !forced {
+            return "pausado".into();
+        }
         let p = Pose::of(i, running);
         Self::kind(&self.kinds, &i.agent).map_or_else(|| p.word().into(), |k| k.word(i, p, running))
     }
@@ -751,6 +867,8 @@ impl AgentsView {
         let role =
             Self::kind(&self.kinds, &i.agent).map_or_else(String::new, |k| k.def().role.clone());
         let actions = Self::kind(&self.kinds, &i.agent).map_or(&[][..], |k| k.actions());
+        let has_report = i.agent == "nitzsche" && !i.memo["report"].is_null();
+        let word = self.word(key, i);
         let mut goal: Vec<(String, String, Hsla, &'static str)> = vec![];
         for it in &i.items {
             if goal.iter().any(|g| g.0 == it.label) {
@@ -831,8 +949,12 @@ impl AgentsView {
                                     .child(
                                         div()
                                             .text_size(px(12.5))
-                                            .text_color(pose_color(&t, p))
-                                            .child(self.word(key, i)),
+                                            .text_color(if word == "pausado" {
+                                                t.muted
+                                            } else {
+                                                pose_color(&t, p)
+                                            })
+                                            .child(word.clone()),
                                     )
                                     .child(
                                         div()
@@ -893,22 +1015,34 @@ impl AgentsView {
                             })),
                     )
                     .child(
-                        div().flex().child(
-                            button(
-                                &t,
-                                "ag-hist",
-                                &if self.hist {
-                                    "Esconder histórico".to_string()
-                                } else {
-                                    format!("Ver histórico ({})", i.history.len())
-                                },
-                                false,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.hist = !this.hist;
-                                cx.notify();
-                            })),
-                        ),
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .when(has_report, |d| {
+                                d.child(
+                                    button(&t, "ag-rep", "Ver relatório", false).on_click(
+                                        cx.listener(|this, _, _, cx| this.show_report(cx)),
+                                    ),
+                                )
+                            })
+                            .child(
+                                button(
+                                    &t,
+                                    "ag-hist",
+                                    &if self.hist {
+                                        "Esconder histórico".to_string()
+                                    } else {
+                                        format!("Ver histórico ({})", i.history.len())
+                                    },
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.hist = !this.hist;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     )
                     .when(self.hist, |d| {
                         d.child(
@@ -1046,6 +1180,7 @@ impl Render for AgentsView {
         let tile = |k: &String, i: &Inst, cx: &mut Context<Self>| {
             let on = cur.as_deref() == Some(k.as_str());
             let p = self.pose(k, i);
+            let word = self.word(k, i);
             let key = k.clone();
             div()
                 .id(SharedString::from(format!("ag-t-{k}")))
@@ -1083,7 +1218,7 @@ impl Render for AgentsView {
                 .child(
                     div()
                         .text_size(px(12.5))
-                        .text_color(if i.error.is_some() {
+                        .text_color(if i.error.is_some() || i.paused || word == "pausado" {
                             t.muted
                         } else {
                             pose_color(&t, p)
@@ -1093,7 +1228,7 @@ impl Render for AgentsView {
                         } else if i.paused {
                             "pausado por você".to_string()
                         } else {
-                            self.word(k, i)
+                            word
                         }),
                 )
         };
@@ -1145,6 +1280,7 @@ impl Render for AgentsView {
                                 ),
                         )
                     })
+                    .child(self.nitzsche_bar(cx))
                     .when(list.is_empty(), |d| {
                         d.child(div().text_color(t.muted).child(
                             "Nenhum MR seu aberto nem para revisar agora. Quando aparecer um, o Mergeável (seus) ou o Nitzsche (dos outros) começa na próxima volta (até 60 s).",

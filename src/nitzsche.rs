@@ -86,9 +86,9 @@ impl Nitzsche {
     }
 }
 
-/// As regras de hoje para entrar na revisão automática.
+/// As regras de hoje para entrar na revisão automática; ligada ou pausada é o `Kind::paused`.
 pub fn eligible(r: &Row, cfg: &Config) -> bool {
-    cfg.enabled && !r.sha.is_empty() && !cfg.out_of_scope(&r.who, &r.path)
+    !r.sha.is_empty() && !cfg.out_of_scope(&r.who, &r.path)
 }
 
 fn row(inst: &Instance) -> Row {
@@ -354,7 +354,7 @@ impl Kind for Nitzsche {
                     now.draft = d["draft"] == true;
                     now.ci = Some(mrs::ci_of(&d));
                 }
-            } else if e.wait_threads {
+            } else if e.wait_threads && Config::load().enabled {
                 let cfg = Config::load();
                 if ai_review::recheck(&r, &mut e, &self.following(), &cfg).is_some() {
                     *memo = serde_json::to_value(&e).unwrap_or_default();
@@ -470,6 +470,10 @@ impl Kind for Nitzsche {
         });
         e.force_sha.clear();
         *memo = serde_json::to_value(&e).unwrap_or_default();
+        // "Revise você" avisa pelo item do usuário; aprovar não avisa, como antes
+        if matches!(e.decision.as_str(), "changes" | "threads") || notice.starts_with("tirei") {
+            memo["notify"] = json!(notice);
+        }
         let mut lines = vec![notice];
         if !e.why.is_empty() && !lines[0].contains(&e.why) {
             lines.push(e.why.clone());
@@ -493,9 +497,18 @@ impl Kind for Nitzsche {
         }
     }
 
-    // desligada, o Nitzsche fica parado com a memória: religar não revisa tudo de novo
+    fn forced(&self, i: &Inst) -> bool {
+        let sha = i.info.data["sha"].as_str().unwrap_or_default();
+        !sha.is_empty() && entry(&i.memo).force_sha == sha
+    }
+
     fn active(&self) -> bool {
-        self.rows.lock().unwrap().is_some() && Config::load().enabled
+        self.rows.lock().unwrap().is_some()
+    }
+
+    // pausado, o Nitzsche segue lendo os MRs mas não roda nem aprova: retomar não revisa tudo de novo
+    fn paused(&self) -> bool {
+        !Config::load().enabled
     }
 
     fn word(&self, i: &Inst, pose: Pose, running: bool) -> String {
@@ -616,8 +629,8 @@ mod tests {
         };
         assert!(eligible(&r("s1"), &on));
         assert!(
-            !eligible(&r("s1"), &Config::default()),
-            "desligada: ninguém"
+            eligible(&r("s1"), &Config::default()),
+            "pausada: continua acompanhando, sem rodar"
         );
         assert!(!eligible(&r(""), &on), "sem sha");
         let mut b = r("s1");
@@ -741,8 +754,10 @@ mod tests {
         assert_eq!(word(&i, Pose::Ready, false), "aprovou");
         assert_eq!(word(&i, Pose::Work, true), "revisando");
         assert_eq!(word(&i, Pose::Work, false), "na fila");
+        assert!(!k.forced(&i));
         k.act("Revisar agora", &mut i).unwrap();
         assert!(crate::agents::should_run(&i.items, None));
+        assert!(k.forced(&i), "roda mesmo com o Nitzsche pausado");
         assert_eq!(entry(&i.memo).force_sha, "s1");
         k.act("Pular", &mut i).unwrap();
         assert!(!crate::agents::should_run(&i.items, None));
