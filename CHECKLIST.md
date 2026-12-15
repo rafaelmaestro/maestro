@@ -475,7 +475,7 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] Mergeável `src/mergeavel.rs`: instâncias, pendências, undraft, publicação, worktree, aviso de pronto; `mr_watch.rs` apagado
 - [ ] Limpeza ignora worktrees de agentes vivos (depois do merge da limpeza de worktrees soltas)
 - [x] UI: modo Agentes (`Alt+9`), Ver no terminal, mascote/Fila/aba MR/lista "Meus", vigia antigo fora do `shell.rs`
-- [ ] Verificação: clippy, testes, teste real na sessão `maestro-test`, prints com dados demo, PR com CI verde
+- [x] Verificação: clippy, testes, teste real na sessão `maestro-test`, prints com dados demo, PR com CI verde
 - Canvas do desenho: claude.ai/artifact/XjuxJXY9UFNL8EFwTEUfwR
 - Spike 1.1 (claude 2.1.347, `--restricted --tools … --settings --strict-mcp-config --permission-mode dontAsk`, `GITLAB_TOKEN=` `GLAB_CONFIG_DIR` vazio): editar, `npm test`, `git add` e `git commit` passam; `git push`, `glab api …/merge -X PUT`, `glab api … -f state_event=close` e `Write` fora da pasta são negados sem pergunta. `npm run evil` (script com `git push --force`) passou e criou a branch no remoto bare: furo de Bash aceito como risco, coberto por branch protection. Commit só casa com o allow como `git commit …` simples (sem `git -c … commit`): o prompt pede assim
 - Spike 1.2: não precisou, o `--restricted` não barra o `git commit`
