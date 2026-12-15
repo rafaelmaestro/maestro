@@ -388,8 +388,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// A worktree do MR, HEAD destacado na branch remota; trabalho local (mudança ou commit não publicado) fica.
-fn prepare(repo: &Path, dir: &Path, source: &str) -> Result<(), String> {
-    git(repo, &["fetch", "-q", "origin", source])?;
+fn prepare(repo: &Path, dir: &Path, source: &str, target: &str) -> Result<(), String> {
+    git(repo, &["fetch", "-q", "origin", source, target])?;
     let remote = format!("origin/{source}");
     if !dir.join(".git").exists() {
         if let Some(p) = dir.parent() {
@@ -624,10 +624,10 @@ impl Kind for Mergeavel {
     }
 
     fn workspace(&self, inst: &Instance) -> Result<PathBuf, String> {
-        let (path, iid, source, _) = data(inst);
+        let (path, iid, source, target) = data(inst);
         let repo = self.repo(&path).ok_or("sem repo local")?;
         let dir = dir_of(inst, iid);
-        prepare(&repo, &dir, &source)?;
+        prepare(&repo, &dir, &source, &target)?;
         if let Ok(m) = fetch(&path, iid) {
             notes_for_agent(&dir, &path, &m);
         }
@@ -1043,7 +1043,7 @@ mod tests {
     fn worktree_keeps_local_work() {
         let (root, repo) = remote_with_repo("wt");
         let dir = root.join("agents/x-1");
-        prepare(&repo, &dir, "feat").unwrap();
+        prepare(&repo, &dir, "feat", "main").unwrap();
         assert!(dir.join("a.txt").exists());
         let exclude = git(&dir, &["rev-parse", "--git-path", "info/exclude"]).unwrap();
         let exclude = if Path::new(&exclude).is_absolute() {
@@ -1060,17 +1060,17 @@ mod tests {
             &root,
             "git clone -q remote.git other && cd other && git checkout -q feat && echo b > b.txt && git add -A && git commit -qm b && git push -q origin feat",
         );
-        prepare(&repo, &dir, "feat").unwrap();
+        prepare(&repo, &dir, "feat", "main").unwrap();
         assert!(dir.join("b.txt").exists(), "remoto avançou: HEAD atualiza");
         sh(&dir, "echo local > c.txt");
         sh(
             &root,
             "cd other && echo d > d.txt && git add -A && git commit -qm d && git push -q origin feat",
         );
-        prepare(&repo, &dir, "feat").unwrap();
+        prepare(&repo, &dir, "feat", "main").unwrap();
         assert!(!dir.join("d.txt").exists(), "mudança local: não reseta");
         sh(&dir, "git add -A && git commit -qm local");
-        prepare(&repo, &dir, "feat").unwrap();
+        prepare(&repo, &dir, "feat", "main").unwrap();
         assert!(dir.join("c.txt").exists(), "commit não publicado fica");
     }
 
@@ -1078,7 +1078,7 @@ mod tests {
     fn push_rebase_and_conflict() {
         let (root, repo) = remote_with_repo("push");
         let dir = root.join("agents/x-2");
-        prepare(&repo, &dir, "feat").unwrap();
+        prepare(&repo, &dir, "feat", "main").unwrap();
         let mut memo = json!({});
         assert!(
             push(&dir, "feat", &mut memo).is_empty(),

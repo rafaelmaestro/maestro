@@ -732,6 +732,8 @@ pub fn start_with(kind: &dyn Kind, st: &mut State, key: &str, dir: PathBuf) -> R
     std::fs::write(&settings, def.settings(&dir).to_string()).map_err(|e| e.to_string())?;
     std::fs::write(&mcp, mcp_cfg.to_string()).map_err(|e| e.to_string())?;
     let prompt = render_prompt(kind, &i.info, &i.memo, &i.items, i.answer.as_deref());
+    // retomar reenvia o histórico inteiro a cada execução; só vale para responder à pergunta do agente
+    let resume = i.answer.is_some();
     let e = st.insts.get_mut(key).ok_or("instância sumiu")?;
     e.last_sent = e
         .items
@@ -747,7 +749,7 @@ pub fn start_with(kind: &dyn Kind, st: &mut State, key: &str, dir: PathBuf) -> R
         .map(|m| format!("MCP {m} não está no ~/.claude.json: rodando sem ele"))
         .collect();
     Ok(Job {
-        args: def.command(&settings, &mcp, e.session.as_deref()),
+        args: def.command(&settings, &mcp, e.session.as_deref().filter(|_| resume)),
         dir,
         prompt,
         env: vec![
@@ -1264,6 +1266,20 @@ mod tests {
             items: Mutex::new(vec![]),
             gone: Mutex::new(vec![]),
         }
+    }
+
+    #[test]
+    fn resumes_only_to_answer_the_agent() {
+        let k = fake();
+        let mut st = State::default();
+        *k.items.lock().unwrap() = vec![item("review", Owner::Agent, Status::Bad)];
+        refresh(&k, &mut st, &HashSet::new());
+        let key = "f:g/p!1";
+        st.insts.get_mut(key).unwrap().session = Some("s1".into());
+        let resumes = |j: &Job| j.args.iter().any(|a| a == "--resume");
+        assert!(!resumes(&start(&k, &mut st, key).unwrap()));
+        st.insts.get_mut(key).unwrap().answer = Some("5".into());
+        assert!(resumes(&start(&k, &mut st, key).unwrap()));
     }
 
     fn ok(text: &str) -> Result<Outcome, String> {

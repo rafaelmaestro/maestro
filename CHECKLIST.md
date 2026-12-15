@@ -523,3 +523,10 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - Do merge à produção (rollout + Cloud Logging)
 - Resumo de ausência
 - Notificação no celular quando você está fora
+
+## Agentes: custo por execução
+
+- [x] Execução começa conversa nova; só retoma para responder à pergunta do agente
+- [x] Mergeável busca também `origin/<target>` antes de rodar (sem `git fetch` negado)
+- [x] Teste do resume
+- [x] PR com CI verde (#101)
