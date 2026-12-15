@@ -135,7 +135,10 @@ fn open_threads(discussions: &Value) -> Vec<&Value> {
         .flatten()
         .filter(|d| {
             let n = &d["notes"][0];
-            let juiz = n["body"].as_str().is_some_and(|b| b.contains("<!-- juiz-"));
+            // achado do juiz (`juiz-f`) é thread para corrigir; o resto dele (veredito, resumo) não
+            let juiz = n["body"]
+                .as_str()
+                .is_some_and(|b| b.contains("<!-- juiz-") && !b.contains("<!-- juiz-f "));
             let loose_bot = mr::is_bot(author(n)) && n["resolvable"] != true;
             n["system"] != true
                 && !juiz
@@ -918,6 +921,7 @@ mod tests {
             json!({ "id": "t3", "notes": [{ "author": { "username": "x" }, "body": "<!-- juiz-ok --> aprovado", "resolvable": true, "resolved": false }] }),
             json!({ "id": "t4", "notes": [{ "author": { "username": "x" }, "body": "mudou", "system": true, "resolvable": true }] }),
             json!({ "id": "t5", "notes": [{ "author": { "username": "GitLabDuo" }, "body": "nada a comentar", "resolvable": false }] }),
+            json!({ "id": "t6", "notes": [{ "author": { "username": "x" }, "body": "🟠 vaza conexão\n<!-- juiz-f F1 r1 b1bebbfe -->", "resolvable": true, "resolved": false }] }),
         ]);
         let v = items_of(
             &mr("running", json!([]), d, json!({})),
@@ -927,6 +931,7 @@ mod tests {
         );
         assert_eq!(find(&v, "thread:t1").owner, Owner::Agent);
         assert_eq!(find(&v, "thread:t2").owner, Owner::Others);
+        assert_eq!(find(&v, "thread:t6").owner, Owner::Agent);
         assert!(
             !v.iter()
                 .any(|i| ["thread:t3", "thread:t4", "thread:t5"].contains(&i.id.as_str()))
