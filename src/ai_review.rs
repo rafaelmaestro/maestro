@@ -20,6 +20,8 @@ pub struct Config {
     pub read_only_connections: Vec<String>,
     /// autor → prefixos de path: fora deles, MR desse autor não entra na revisão automática
     pub author_only_in: std::collections::HashMap<String, Vec<String>>,
+    /// repos (ou grupos) fora da revisão automática
+    pub skip_repos: Vec<String>,
 }
 
 impl Default for Config {
@@ -31,6 +33,7 @@ impl Default for Config {
             never_approve: vec!["ctbz/devops/".into()],
             read_only_connections: vec![],
             author_only_in: Default::default(),
+            skip_repos: vec![],
         }
     }
 }
@@ -43,7 +46,11 @@ pub fn config_path() -> PathBuf {
 
 impl Config {
     pub fn out_of_scope(&self, author: &str, path: &str) -> bool {
-        self.author_only_in
+        self.skip_repos.iter().any(|p| {
+            let g = p.trim_end_matches('/');
+            path == g || path.strip_prefix(g).is_some_and(|r| r.starts_with('/'))
+        }) || self
+            .author_only_in
             .get(author.trim_start_matches('@'))
             .is_some_and(|ps| !ps.iter().any(|p| path.starts_with(p.as_str())))
     }
@@ -1065,6 +1072,17 @@ mod gate_tests {
         assert!(cfg.out_of_scope("@bot", "g/b/x"));
         assert!(!cfg.out_of_scope("@bot", "g/a/x"));
         assert!(!cfg.out_of_scope("@zé", "g/b/x"));
+        let cfg = Config {
+            skip_repos: vec!["g/c".to_string()],
+            ..Config::default()
+        };
+        assert!(cfg.out_of_scope("@zé", "g/c"));
+        assert!(!cfg.out_of_scope("@zé", "g/b"));
+        assert!(
+            !cfg.out_of_scope("@zé", "g/cd"),
+            "outro repo com o mesmo começo"
+        );
+        assert!(cfg.out_of_scope("@zé", "g/c/sub"));
     }
 
     #[test]

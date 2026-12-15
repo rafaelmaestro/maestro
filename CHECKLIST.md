@@ -538,3 +538,10 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] Prompt explica quando usar
 - [x] e2e cobre o PUT antes da resposta (e deixa de esperar `--resume`)
 - [x] PR com CI verde (#102)
+
+## Nitzsche: repos fora da revisão
+
+- [x] `skip_repos` no ai-review.json (repo exato ou grupo), com teste
+- [x] README
+- [x] canais-knowledge-book-tech no config local
+- [x] PR com CI verde (#103)
