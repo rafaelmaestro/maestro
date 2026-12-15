@@ -79,7 +79,7 @@ O Maestro não tem editor próprio: ele abre o que você já usa.
 - **Quem aprova é o Maestro, não o modelo:** o veredito só propõe. A aprovação sai quando todos os checks passam, não há achado grave nem thread aberta, toda afirmação crítica foi confirmada, o pipeline está verde, o MR está fora do draft e sem commit novo, e você segue o autor. Commit novo que não passa de novo tira a aprovação.
 - **Re-revisão:** depois de aprovar ou pedir mudanças, a próxima revisão olha só o delta.
 - **Banco de produção só leitura:** quando o MR afirma algo sobre os dados, o revisor confere pelas conexões do `dbx` marcadas como só leitura, com um hook que barra qualquer SQL que não seja leitura. Sem acesso ao banco, a afirmação crítica segura a aprovação e o motivo aparece no detalhe.
-- **Configuração** em `~/.config/maestro/ai-review.json`: `enabled` (o Pausar o Nitzsche), `auto_comment`, `never_approve` (prefixos de repo que nunca aprovam sozinhos), `read_only_connections` e `author_only_in` (autor → prefixos de path fora dos quais o MR dele não ganha Nitzsche) e `skip_repos` (repos ou grupos que o Nitzsche não revisa). O gasto conta no teto do dia dos agentes.
+- **Configuração** em `~/.config/maestro/ai-review.json`: `enabled` (o Pausar o Nitzsche), `auto_comment`, `never_approve` (prefixos de repo que nunca aprovam sozinhos), `read_only_connections`, `author_only_in` (autor → prefixos de path fora dos quais o MR dele não ganha Nitzsche) e `skip_repos` (repos ou grupos que o Nitzsche não revisa). O gasto conta no teto do dia dos agentes.
 
 ### Bancos (túneis)
 
