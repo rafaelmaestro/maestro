@@ -551,4 +551,4 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] Prompt: um comando por chamada; hook por ambiente → valida e `--no-verify`; nunca `ask` por isso
 - [x] Commits dos agentes sem `Co-Authored-By` (settings + prompt)
 - [x] Testado com claude real: hook sem `DATABASE_URL` → commit com `--no-verify`, sem atribuição
-- [ ] PR com CI verde
+- [x] PR com CI verde (#104)
