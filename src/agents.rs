@@ -760,15 +760,28 @@ fn read_stream(out: impl Read, on_step: &dyn Fn(String)) -> Option<Outcome> {
 /// Roda o `claude`; sessão que não existe mais vira uma execução nova. Bloqueia por minutos.
 pub fn execute(job: &Job, bin: &str, on_step: &dyn Fn(String)) -> Result<Outcome, String> {
     let once = |args: &[String]| -> Result<(Option<Outcome>, String), String> {
-        let mut child = Command::new(bin)
-            .args(args)
-            .current_dir(&job.dir)
-            .envs(job.env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("{bin}: {e}"))?;
+        let spawn = || {
+            Command::new(bin)
+                .args(args)
+                .current_dir(&job.dir)
+                .envs(job.env.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        };
+        // ETXTBSY: outro processo fez fork com o executável ainda aberto para escrita; passa em milissegundos
+        let mut child = spawn();
+        for _ in 0..20 {
+            match &child {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    child = spawn();
+                }
+                _ => break,
+            }
+        }
+        let mut child = child.map_err(|e| format!("{bin}: {e}"))?;
         if let Some(mut i) = child.stdin.take() {
             let _ = i.write_all(job.prompt.as_bytes());
         }
