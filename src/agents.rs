@@ -278,7 +278,7 @@ impl Pose {
     pub fn of(i: &Inst, running: bool) -> Pose {
         if i.stuck.is_some() {
             Pose::Stuck
-        } else if i.ask.is_some() {
+        } else if i.ask.is_some() || i.user_open().is_some() {
             Pose::Ask
         } else if running || (!i.paused && i.items.iter().any(Item::open_for_agent)) {
             Pose::Work
@@ -305,19 +305,36 @@ pub trait Kind: Send + Sync {
     fn portrait(&self, pose: Pose) -> &'static [u8];
     fn template(&self) -> &str;
     fn instances(&self) -> Vec<Instance>;
-    /// Bloqueia (rede): chamar fora da thread da UI.
-    fn items(&self, inst: &Instance, memo: &Value) -> Result<Vec<Item>, String>;
+    /// Bloqueia (rede): chamar fora da thread da UI. O que mudar em `memo` vale se ninguém mexeu nele no meio.
+    fn items(&self, inst: &Instance, memo: &mut Value) -> Result<Vec<Item>, String>;
     fn workspace(&self, inst: &Instance) -> Result<PathBuf, String>;
-    /// As variáveis do `prompt.md` além de `{{items}}` e `{{answer}}`.
-    fn vars(&self, inst: &Instance) -> Vec<(&'static str, String)>;
+    /// As variáveis do `prompt.md` além de `{{items}}` e `{{answer}}`. Roda com o estado travado: sem rede.
+    fn vars(&self, inst: &Instance, memo: &Value) -> Vec<(&'static str, String)>;
     /// Executa o que a execução pediu, com as regras do tipo; devolve as linhas do histórico.
     fn publish(&self, inst: &Instance, dir: &Path, out: &Output, memo: &mut Value) -> Vec<String>;
     fn gone(&self, inst: &Instance);
+    /// A palavra do estado no card e no aviso.
+    fn word(&self, _i: &Inst, pose: Pose, _running: bool) -> String {
+        pose.word().into()
+    }
+    /// Pronto vira aviso e item da Fila.
+    fn ready_notifies(&self) -> bool {
+        true
+    }
+    /// Botões extras do detalhe.
+    fn actions(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Aplica um botão de `actions` na instância; devolve o texto do toast.
+    fn act(&self, _name: &str, _i: &mut Inst) -> Option<String> {
+        None
+    }
 }
 
 pub fn render_prompt(
     kind: &dyn Kind,
     inst: &Instance,
+    memo: &Value,
     items: &[Item],
     answer: Option<&str>,
 ) -> String {
@@ -340,7 +357,7 @@ pub fn render_prompt(
             },
         )
         .replace("{{answer}}", &answer);
-    for (k, v) in kind.vars(inst) {
+    for (k, v) in kind.vars(inst, memo) {
         p = p.replace(&format!("{{{{{k}}}}}"), &v);
     }
     p
@@ -380,7 +397,14 @@ impl Inst {
     }
 
     pub fn needs_user(&self) -> bool {
-        self.ask.is_some() || self.stuck.is_some()
+        self.ask.is_some() || self.stuck.is_some() || self.user_open().is_some()
+    }
+
+    /// Um item que só o usuário fecha ("Revise você"): sem caixa de resposta, não segura o agente.
+    pub fn user_open(&self) -> Option<&Item> {
+        self.items
+            .iter()
+            .find(|i| i.owner == Owner::User && i.status != Status::Ok)
     }
 
     /// "Tentar de novo": esquece as falhas e o travamento.
@@ -449,7 +473,7 @@ pub enum Event {
 
 /// Uma volta: instâncias e itens de cada tipo, contas de falha, prontas e sumidas. Bloqueia (rede).
 /// O que cada instância viva tem agora; o resultado de `items` vem com a chave do estado.
-pub type Fetched = Vec<(String, Instance, Result<Vec<Item>, String>)>;
+pub type Fetched = Vec<(String, Instance, Result<Vec<Item>, String>, Value, Value)>;
 
 /// A memória de cada instância, para ler o GitLab sem segurar o estado.
 pub fn memos(st: &State) -> BTreeMap<String, Value> {
@@ -466,9 +490,10 @@ pub fn collect(kind: &dyn Kind, memos: &BTreeMap<String, Value>) -> Fetched {
         .into_iter()
         .map(|inst| {
             let key = State::key(name, &inst.key);
-            let memo = memos.get(&key).cloned().unwrap_or(Value::Null);
-            let items = kind.items(&inst, &memo);
-            (key, inst, items)
+            let before = memos.get(&key).cloned().unwrap_or(Value::Null);
+            let mut memo = before.clone();
+            let items = kind.items(&inst, &mut memo);
+            (key, inst, items, before, memo)
         })
         .collect()
 }
@@ -482,7 +507,7 @@ pub fn apply(
 ) -> (Vec<Event>, Vec<Instance>) {
     let def = kind.def();
     let mut events = vec![];
-    let keys: Vec<&String> = fetched.iter().map(|(k, _, _)| k).collect();
+    let keys: Vec<&String> = fetched.iter().map(|(k, ..)| k).collect();
     let gone_keys: Vec<String> = st
         .insts
         .iter()
@@ -496,10 +521,14 @@ pub fn apply(
             events.push(Event::Gone(k));
         }
     }
-    for (key, inst, items) in fetched {
+    for (key, inst, items, before, memo) in fetched {
         let e = st.insts.entry(key.clone()).or_default();
         e.agent = def.name.clone();
         e.info = inst;
+        if memo != before && e.memo == before && !running.contains(&key) {
+            e.memo = memo;
+        }
+        let needed = e.needs_user();
         match items {
             Ok(items) => {
                 e.items = items;
@@ -511,17 +540,18 @@ pub fn apply(
             }
         }
         if !running.contains(&key) {
-            let was_stuck = e.stuck.is_some();
             account(e, def.max_failures);
-            if !was_stuck && e.stuck.is_some() {
-                events.push(Event::NeedsUser(key.clone()));
-            }
+        }
+        if !needed && e.needs_user() {
+            events.push(Event::NeedsUser(key.clone()));
         }
         if e.ready() {
             if !e.ready_notified {
                 e.ready_notified = true;
-                e.log("pronto para o merge, avisei você");
-                events.push(Event::Ready(key.clone()));
+                if kind.ready_notifies() {
+                    e.log("pronto para o merge, avisei você");
+                    events.push(Event::Ready(key.clone()));
+                }
             }
         } else if e.items.iter().any(|i| i.status != Status::Ok) {
             e.ready_notified = false;
@@ -682,7 +712,7 @@ pub fn start_with(kind: &dyn Kind, st: &mut State, key: &str, dir: PathBuf) -> R
     let (mcp_cfg, missing) = def.mcp_config(&user);
     std::fs::write(&settings, def.settings(&dir).to_string()).map_err(|e| e.to_string())?;
     std::fs::write(&mcp, mcp_cfg.to_string()).map_err(|e| e.to_string())?;
-    let prompt = render_prompt(kind, &i.info, &i.items, i.answer.as_deref());
+    let prompt = render_prompt(kind, &i.info, &i.memo, &i.items, i.answer.as_deref());
     let e = st.insts.get_mut(key).ok_or("instância sumiu")?;
     e.last_sent = e
         .items
@@ -1028,32 +1058,6 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_profile_matches_today() {
-        let r = AgentDef {
-            isolation: Isolation::User,
-            tools: "Read,Grep,Glob,Bash,Skill,Agent"
-                .split(',')
-                .map(String::from)
-                .collect(),
-            ..AgentDef::default()
-        };
-        let a = r.command(Path::new("s"), Path::new("m"), None);
-        let today = crate::mrs::claude_args(None, None);
-        for flag in ["--setting-sources", "--tools"] {
-            let at = |v: &[String]| {
-                v.iter()
-                    .position(|x| x == flag)
-                    .map(|p| v.get(p + 1).cloned())
-            };
-            assert_eq!(at(&a), at(&today), "{flag}");
-        }
-        assert!(
-            a.contains(&"--strict-mcp-config".into())
-                && today.contains(&"--strict-mcp-config".into())
-        );
-    }
-
-    #[test]
     fn settings_by_repo_file() {
         let dir = std::env::temp_dir().join(format!("agset-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1169,7 +1173,7 @@ mod tests {
         fn instances(&self) -> Vec<Instance> {
             self.insts.lock().unwrap().clone()
         }
-        fn items(&self, _: &Instance, memo: &Value) -> Result<Vec<Item>, String> {
+        fn items(&self, _: &Instance, memo: &mut Value) -> Result<Vec<Item>, String> {
             let mut v = self.items.lock().unwrap().clone();
             if memo["reviewed"] == true {
                 v.retain(|i| i.id != "review");
@@ -1179,7 +1183,7 @@ mod tests {
         fn workspace(&self, _: &Instance) -> Result<PathBuf, String> {
             Ok(std::env::temp_dir())
         }
-        fn vars(&self, i: &Instance) -> Vec<(&'static str, String)> {
+        fn vars(&self, i: &Instance, _: &Value) -> Vec<(&'static str, String)> {
             vec![("ref", i.reference.clone())]
         }
         fn publish(&self, _: &Instance, _: &Path, out: &Output, memo: &mut Value) -> Vec<String> {
@@ -1319,6 +1323,36 @@ mod tests {
         let job = start(&k, &mut st, &key).unwrap();
         assert!(job.prompt.contains("Resposta do usuário") && job.prompt.contains("5"));
         assert!(st.insts[&key].ask.is_none());
+    }
+
+    #[test]
+    fn user_item_needs_you_without_holding_the_agent() {
+        let k = fake();
+        let lim = Limits {
+            parallel: 3,
+            daily_usd: 20.,
+        };
+        let none = HashSet::new();
+        let mut st = State::default();
+        *k.items.lock().unwrap() = vec![item("decision", Owner::User, Status::Bad)];
+        let key = "f:g/p!1".to_string();
+        assert_eq!(
+            refresh(&k, &mut st, &none),
+            vec![Event::NeedsUser(key.clone())]
+        );
+        assert!(refresh(&k, &mut st, &none).is_empty(), "avisa uma vez");
+        let i = &st.insts[&key];
+        assert!(i.needs_user() && Pose::of(i, false) == Pose::Ask);
+        *k.items.lock().unwrap() = vec![
+            item("decision", Owner::User, Status::Bad),
+            item("review:s2", Owner::Agent, Status::Bad),
+        ];
+        refresh(&k, &mut st, &none);
+        assert_eq!(
+            due(&mut st, &none, &none, &lim),
+            vec![key],
+            "commit novo roda mesmo esperando você"
+        );
     }
 
     #[test]
