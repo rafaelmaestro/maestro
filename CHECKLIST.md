@@ -514,7 +514,7 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] Lista compacta do Nitzsche (título sem "Draft:", etiqueta draft, repo !iid · autor, estado)
 - [x] Pulados, aprovados e "você revisou" recolhidos em "Sem nada a fazer", com mostrar/esconder
 - [x] Verificação: clippy, testes, teste no app (`maestro-test`, inbox de exemplo com 12 MRs: 7 pulados, aprovado, comentou, Revise você, revisando, esperando CI)
-- [ ] PR com CI verde
+- [x] PR com CI verde (#100)
 - Além do protótipo: estado "em draft", "CI vermelho" e "espera o CI" quando a revisão ainda não rodou (antes dizia "espera o autor"); sem a contagem do agente que tem zero MRs; o detalhe sem seleção cai no primeiro item visível
 
 ## Backlog (não entra sem decisão)
