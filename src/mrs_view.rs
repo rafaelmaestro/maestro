@@ -29,8 +29,10 @@ pub enum Event {
     Notify(String, String),
     /// "?" num bloco: a gaveta "Perguntar ao Claude"
     AskClaude(crate::ask::Ctx),
-    /// seus MRs abertos, a cada volta do polling: o vigia do shell decide o que mandar ao Claude
-    Mine(String, Vec<Row>),
+    /// seus MRs abertos e (quando a leitura deu certo) "Para revisar" com o grupo, a cada volta do polling
+    Mine(String, Vec<Row>, Option<Vec<Row>>),
+    /// o retrato do Nitzsche numa linha: abre o detalhe dele no modo Agentes
+    Agent(String),
 }
 
 #[derive(Clone, Copy)]
@@ -61,8 +63,6 @@ enum Tab {
     Reviewed,
     Mine,
     Group,
-    /// MRs revisados pela IA (reviewer + grupo)
-    Ai,
 }
 
 enum Phase {
@@ -136,12 +136,12 @@ pub struct MrsView {
     theme: Theme,
     anchors: Anchors,
     _poll: Task<()>,
-    /// uma volta da revisão automática rodando (uma por vez)
-    ai_busy: bool,
-    ai: crate::ai_review::State,
-    ai_cfg: crate::ai_review::Config,
     /// a pose do Mergeável de cada MR seu (lista "Meus")
     poses: HashMap<String, crate::agents::Pose>,
+    /// o Nitzsche de cada MR de "Para revisar": chave do estado, pose e veredito
+    nz: HashMap<String, (String, crate::agents::Pose, String)>,
+    /// relatório salvo do Nitzsche na gaveta: (`path!iid`, sha revisada) para os rascunhos caírem nas linhas certas
+    report_sha: Option<(String, String)>,
 }
 
 impl EventEmitter<Event> for MrsView {}
@@ -287,10 +287,9 @@ impl MrsView {
             theme,
             anchors,
             _poll: poll,
-            ai_busy: false,
-            ai: crate::ai_review::State::load(),
-            ai_cfg: crate::ai_review::Config::load(),
             poses: agent_poses(),
+            nz: reviewer_poses(),
+            report_sha: None,
         }
     }
 
@@ -316,26 +315,6 @@ impl MrsView {
             Tab::Review | Tab::Reviewed => 0,
             Tab::Mine => 1,
             Tab::Group => 2,
-            Tab::Ai => {
-                let (a, b) = (self.lists[0].clone()?, self.lists[2].clone()?);
-                let mut v: Vec<Row> = a.unwrap_or_default();
-                for r in b.unwrap_or_default() {
-                    if !v.iter().any(|x| x.key() == r.key()) {
-                        v.push(r);
-                    }
-                }
-                v.retain(|r| {
-                    !self.is_reviewed(r)
-                        && self.ai.mrs.get(&r.key()).is_some_and(|e| {
-                            e.sha != r.sha
-                                || e.status != "ignored"
-                                    && e.approved_sha.as_deref() != Some(r.sha.as_str())
-                        })
-                });
-                // ISO 8601: a ordem do texto é a da data
-                v.sort_by(|a, b| b.created.cmp(&a.created));
-                return Some(Ok(v));
-            }
         };
         self.lists[i].clone().map(|l| {
             l.map(|v| match tab {
@@ -344,110 +323,6 @@ impl MrsView {
                 _ => v,
             })
         })
-    }
-
-    fn ai_rows(&self) -> Vec<Row> {
-        let mut v: Vec<Row> = Vec::new();
-        for r in self.lists[0]
-            .iter()
-            .chain(&self.lists[2])
-            .flatten()
-            .flatten()
-        {
-            if !v.iter().any(|w| w.key() == r.key()) {
-                v.push(r.clone());
-            }
-        }
-        v
-    }
-
-    fn ai_tick(&mut self, force: bool, only: Option<String>, cx: &mut Context<Self>) {
-        let rows = self.ai_rows();
-        if self.ai_busy || rows.is_empty() {
-            return;
-        }
-        self.ai_busy = true;
-        let full = only.is_some();
-        cx.spawn(async move |this, cx| {
-            let bg = cx.background_executor().clone();
-            let pick = bg
-                .spawn(async move { crate::ai_review::next(&rows, force, only.as_deref()) })
-                .await;
-            let (pick, notices) = pick;
-            let _ = this.update(cx, |this, cx| {
-                this.ai = crate::ai_review::State::load();
-                for (key, text) in notices {
-                    cx.emit(Event::Notify(text, key));
-                }
-                if pick.is_none() {
-                    this.ai_busy = false;
-                    if force {
-                        cx.emit(Event::Toast("Nada na fila para revisar agora".into()));
-                    }
-                }
-                cx.notify();
-            });
-            let Some((r, d)) = pick else { return };
-            let (out, ok) = bg
-                .spawn(async move { crate::ai_review::run(r, d, full) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.ai_busy = false;
-                this.ai = crate::ai_review::State::load();
-                if let Some((key, text)) = out {
-                    cx.emit(Event::Notify(text, key));
-                }
-                if ok {
-                    this.refresh(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn ai_now(&mut self, cx: &mut Context<Self>) {
-        if self.ai_busy {
-            let msg = match self.ai.mrs.iter().find(|e| e.1.status == "run") {
-                Some((k, _)) => format!("Já revisando {k}"),
-                None => "Já tem uma revisão rodando".into(),
-            };
-            return cx.emit(Event::Toast(msg));
-        }
-        cx.emit(Event::Toast("Revisando o próximo da fila".into()));
-        self.ai_tick(true, None, cx);
-    }
-
-    fn ai_row(&self, cx: &App) -> Option<Row> {
-        (self.tab == Tab::Ai && self.open.is_none())
-            .then(|| self.rows(cx).get(self.sel).cloned())
-            .flatten()
-    }
-
-    fn ai_now_row(&mut self, r: Row, cx: &mut Context<Self>) {
-        if self.ai_busy {
-            return self.ai_now(cx);
-        }
-        cx.emit(Event::Toast(format!(
-            "Revisando {} !{} agora",
-            r.proj(),
-            r.iid
-        )));
-        self.ai_tick(true, Some(r.key()), cx);
-    }
-
-    fn ai_skip_row(&mut self, r: Row, cx: &mut Context<Self>) {
-        if self.ai.mrs.get(&r.key()).is_some_and(|e| e.status == "run") {
-            return cx.emit(Event::Toast("Esse MR está sendo revisado agora".into()));
-        }
-        crate::ai_review::ignore(&r.key(), &r.sha);
-        self.ai = crate::ai_review::State::load();
-        cx.emit(Event::Toast(format!(
-            "{} !{} pulado até o próximo commit",
-            r.proj(),
-            r.iid
-        )));
-        cx.notify();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -476,11 +351,22 @@ impl MrsView {
             }
             let fresh_review = lists[0].as_ref().ok().cloned();
             let mine = lists[1].as_ref().ok().cloned();
+            // "Para revisar" e o grupo, como a revisão automática de antes; só com as duas leituras boas
+            let to_review = match (&lists[0], &lists[2]) {
+                (Ok(a), Ok(b)) => {
+                    let mut v = a.clone();
+                    for r in b {
+                        if !v.iter().any(|x| x.key() == r.key()) {
+                            v.push(r.clone());
+                        }
+                    }
+                    Some(v)
+                }
+                _ => None,
+            };
             let _ = this.update(cx, |this, cx| {
                 this.me = me;
                 this.seen = std::fs::read_to_string(mrs::seen_file()).unwrap_or_default();
-                this.ai = crate::ai_review::State::load();
-                this.ai_cfg = crate::ai_review::Config::load();
                 this.poses = agent_poses();
                 this.lists = lists.map(Some);
                 if let Some(v) = fresh_review {
@@ -488,9 +374,8 @@ impl MrsView {
                     this.announce(n, cx);
                 }
                 if let (Some(v), false) = (mine, me_name.is_empty()) {
-                    cx.emit(Event::Mine(me_name.clone(), v));
+                    cx.emit(Event::Mine(me_name.clone(), v, to_review));
                 }
-                this.ai_tick(false, None, cx);
                 cx.notify();
             });
             for r in watch {
@@ -812,22 +697,6 @@ impl MrsView {
 
     /// `novo`, `revisado` ou `+N commits` (o sha mudou desde a sua última revisão).
     fn pill(&self, r: &Row) -> (&'static str, String) {
-        let ai = self
-            .ai
-            .mrs
-            .get(&r.key())
-            .filter(|e| e.sha == r.sha || self.tab == Tab::Ai);
-        if let Some(e) = ai {
-            let p = e.pill();
-            // na aba IA, o que você fez no MR (aprovar, comentar, revisar) vale mais que o "revise você"
-            let you = e.sha == r.sha && p.0 == "inc" && self.is_reviewed(r);
-            if self.tab == Tab::Ai && !you
-                || (matches!(p.0, "inc" | "bad") && !self.is_reviewed(r) || e.status == "run")
-                || p.0 == "ok" && e.sha == r.sha
-            {
-                return p;
-            }
-        }
         if self.replied.contains_key(&r.key()) {
             return ("reply", "nova resposta".into());
         }
@@ -1219,32 +1088,37 @@ impl MrsView {
         cx.notify();
     }
 
-    /// Na aba IA, Enter abre o relatório salvo na gaveta (sem rodar de novo); fora dela, o MR.
-    fn open_or_report(&mut self, row: Row, cx: &mut Context<Self>) {
-        let rep = (self.tab == Tab::Ai)
-            .then(|| self.ai.mrs.get(&row.key()))
+    /// O veredito do Nitzsche de cada MR, ao vivo (o estado em disco não sabe quem está rodando).
+    pub fn set_reviewers(
+        &mut self,
+        nz: HashMap<String, (String, crate::agents::Pose, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nz != nz {
+            self.nz = nz;
+            cx.notify();
+        }
+    }
+
+    /// "Ver relatório" do Nitzsche: o relatório salvo na gaveta, sem rodar de novo.
+    pub fn show_report(
+        &mut self,
+        key: &str,
+        mut rep: mrs::Report,
+        sha: String,
+        cost: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let row = self
+            .lists
+            .iter()
             .flatten()
-            .and_then(|e| {
-                let mut r = e.report.clone()?;
-                // só exibição: o veredito que virou approve de verdade nesta sha
-                if e.approved_sha.as_deref() == Some(e.sha.as_str()) {
-                    r.verdict = "approved".into();
-                }
-                Some((r, e.cost))
-            });
-        let Some((mut rep, cost)) = rep else {
-            if self.tab == Tab::Ai {
-                if let Some(e) = self.ai.mrs.get(&row.key()) {
-                    cx.emit(Event::Toast(format!(
-                        "{} !{}: {}",
-                        row.proj(),
-                        row.iid,
-                        e.why
-                    )));
-                }
-                return;
-            }
-            return self.open_row(row, cx);
+            .flatten()
+            .flatten()
+            .find(|r| r.key() == key)
+            .cloned();
+        let Some(row) = row else {
+            return cx.emit(Event::Toast("O MR não está mais na inbox".into()));
         };
         let f = std::mem::take(&mut rep.findings)
             .into_iter()
@@ -1253,6 +1127,7 @@ impl MrsView {
                 (x, on)
             })
             .collect();
+        self.report_sha = Some((key.to_string(), sha));
         self.drawer = Some(Drawer {
             row,
             phase: Phase::Done(f, cost, rep),
@@ -1260,19 +1135,6 @@ impl MrsView {
             pid: None,
             ci_warn: None,
         });
-        cx.notify();
-    }
-
-    fn toggle_ai(&mut self, cx: &mut Context<Self>) {
-        let mut c = crate::ai_review::Config::load();
-        c.enabled = !c.enabled;
-        c.save();
-        cx.emit(Event::Toast(if c.enabled {
-            "Revisão automática retomada".into()
-        } else {
-            "Revisão automática pausada".into()
-        }));
-        self.ai_cfg = c;
         cx.notify();
     }
 
@@ -1421,10 +1283,11 @@ impl MrsView {
         let head = if same {
             self.head()
         } else {
-            // relatório salvo da aba IA: o MR ainda vai carregar; as linhas são da sha revisada
-            let sha = self.ai.mrs.get(&row.key()).map(|e| e.sha.clone());
             self.open_row(row.clone(), cx);
-            sha.unwrap_or_else(|| row.sha.clone())
+            self.report_sha
+                .take()
+                .filter(|(k, _)| *k == row.key())
+                .map_or_else(|| row.sha.clone(), |(_, s)| s)
         };
         let list = self.drafts.entry(row.key()).or_default();
         for (x, on) in f.into_iter().filter(|x| x.1) {
@@ -1523,7 +1386,7 @@ impl MrsView {
             }
             ("enter", None) => {
                 if let Some(r) = self.rows(cx).get(self.sel).cloned() {
-                    self.open_or_report(r, cx);
+                    self.open_row(r, cx);
                 }
             }
             ("/", None) => {
@@ -1531,16 +1394,6 @@ impl MrsView {
                 window.focus(&f, cx);
             }
             ("r", None) if !k.modifiers.modified() => self.refresh(cx),
-            ("a", None) if !k.modifiers.modified() => {
-                if let Some(r) = self.ai_row(cx) {
-                    self.ai_now_row(r, cx)
-                }
-            }
-            ("x", None) if !k.modifiers.modified() => {
-                if let Some(r) = self.ai_row(cx) {
-                    self.ai_skip_row(r, cx)
-                }
-            }
             ("o", None) if !k.modifiers.modified() => {
                 if let Some(r) = self.rows(cx).get(self.sel) {
                     self.open_gitlab(r);
@@ -1624,8 +1477,7 @@ impl MrsView {
                     .child(tab("ib-rev", "Para revisar", Tab::Review))
                     .child(tab("ib-done", "Revisados", Tab::Reviewed))
                     .child(tab("ib-mine", "Meus", Tab::Mine))
-                    .child(tab("ib-grp", &group, Tab::Group))
-                    .child(tab("ib-ai", "IA", Tab::Ai)),
+                    .child(tab("ib-grp", &group, Tab::Group)),
             )
             .child(div().flex_1())
             .child(
@@ -1635,44 +1487,6 @@ impl MrsView {
                 })),
             )
             .child(div().w(px(200.)).child(self.filter.clone()));
-        let on = self.ai_cfg.enabled;
-        let ai_bar = (self.tab == Tab::Ai).then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(12.))
-                .px(px(12.))
-                .py(px(8.))
-                .border_b_1()
-                .border_color(t.line)
-                .text_size(px(13.))
-                .child(div().font_family(t.mono.clone()).child(format!(
-                    "{} · hoje US$ {} / {}",
-                    if on { "● automática" } else { "⏸ pausada" },
-                    crate::sidebar::brl(if self.ai.day == crate::vault::today() { self.ai.spent } else { 0. }),
-                    self.ai_cfg.daily_budget
-                )))
-                .children(self.ai.mrs.iter().find(|e| e.1.status == "run").map(|(k, _)| {
-                    let title = self.ai_rows().into_iter().find(|r| r.key() == *k);
-                    let label = title.map_or(k.clone(), |r| format!("{} !{}", r.proj(), r.iid));
-                    div()
-                        .font_family(t.mono.clone())
-                        .text_color(t.accent)
-                        .child(format!("⟳ revisando {label}"))
-                }))
-                .child(div().flex_1().min_w_0().text_color(t.muted).child(
-                    "Aprova sozinha os MRs de quem você segue no GitLab, fora repos de devops. Comenta sozinha quando acha problema; quem você não segue nunca recebe aprovação.",
-                ))
-                .child(
-                    button(&t, "ai-now", "Revisar agora", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.ai_now(cx))),
-                )
-                .child(
-                    button(&t, "ai-pause", if on { "Pausar" } else { "Retomar" }, false)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_ai(cx))),
-                )
-        });
         let q = self.filter.read(cx).value.clone();
         let mut list = div()
             .id("ib-list")
@@ -1693,10 +1507,6 @@ impl MrsView {
                     "Esc limpa o filtro.".into(),
                 ))
             }
-            Some(Ok(_)) if rows.is_empty() && self.tab == Tab::Ai => list = list.child(self.empty(
-                "Nada aqui".into(),
-                "MRs em que você é reviewer e os do grupo aparecem aqui quando a IA revisa.".into(),
-            )),
             Some(Ok(_)) if rows.is_empty() => {
                 list = list.child(self.empty(
                     "Nenhum MR aguardando você".into(),
@@ -1704,9 +1514,7 @@ impl MrsView {
                 ))
             }
             Some(Ok(_)) => {
-                let pill_w = if self.tab == Tab::Ai
-                    || rows.iter().any(|r| self.pill(r).1.chars().count() > 13)
-                {
+                let pill_w = if rows.iter().any(|r| self.pill(r).1.chars().count() > 13) {
                     160.
                 } else {
                     110.
@@ -1720,10 +1528,6 @@ impl MrsView {
                         "bad" => red(),
                         _ => t.muted,
                     };
-                    let why = (self.tab == Tab::Ai)
-                        .then(|| self.ai.mrs.get(&r.key()).map(|e| e.why.clone()))
-                        .flatten()
-                        .filter(|w| !w.is_empty());
                     let (ci, cc) = Self::ci_label(self.ci.get(&r.key()).copied(), &t);
                     let dot = match pk {
                         "new" => Some(t.accent),
@@ -1731,7 +1535,6 @@ impl MrsView {
                         _ => None,
                     };
                     let r2 = r.clone();
-                    let sel_ai = self.tab == Tab::Ai && i == self.sel;
                     list = list.child(
                         div()
                             .id(("ib", i))
@@ -1748,7 +1551,7 @@ impl MrsView {
                             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                                 this.sel = i;
                                 if e.click_count() == 2 {
-                                    this.open_or_report(r2.clone(), cx);
+                                    this.open_row(r2.clone(), cx);
                                 }
                                 cx.notify();
                             }))
@@ -1769,6 +1572,41 @@ impl MrsView {
                                     ))
                                 },
                             )
+                            .when_some(
+                                self.nz
+                                    .get(&r.key())
+                                    .cloned()
+                                    .filter(|_| self.tab == Tab::Review),
+                                |d, (key, p, w)| {
+                                    d.child(
+                                        div()
+                                            .id(("ib-nz", i))
+                                            .w(px(130.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.stop_propagation();
+                                                cx.emit(Event::Agent(key.clone()));
+                                            }))
+                                            .child(crate::agents_view::portrait(
+                                                &t,
+                                                crate::nitzsche::portrait(p),
+                                                p,
+                                                22.,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .text_color(t.muted)
+                                                    .child(w),
+                                            ),
+                                    )
+                                },
+                            )
                             .child(
                                 div()
                                     .w(px(200.))
@@ -1787,67 +1625,7 @@ impl MrsView {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .child(div().truncate().child(r.title.clone()))
-                                    .when_some(why, |d, w| {
-                                        d.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .text_size(px(12.))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_color(t.muted)
-                                                        .child(w),
-                                                )
-                                                .when(sel_ai, |d| {
-                                                    let (a, b, g) =
-                                                        (r.clone(), r.clone(), r.clone());
-                                                    d.child(
-                                                        button(
-                                                            &t,
-                                                            ("ai-row-now", i),
-                                                            "Revisar agora",
-                                                            false,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.ai_now_row(a.clone(), cx)
-                                                            },
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        button(
-                                                            &t,
-                                                            ("ai-row-skip", i),
-                                                            "Pular",
-                                                            false,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.ai_skip_row(b.clone(), cx)
-                                                            },
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        button(
-                                                            &t,
-                                                            ("ai-row-gl", i),
-                                                            "Abrir no GitLab",
-                                                            false,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, _| {
-                                                                this.open_gitlab(&g)
-                                                            },
-                                                        )),
-                                                    )
-                                                }),
-                                        )
-                                    }),
+                                    .child(div().truncate().child(r.title.clone())),
                             )
                             .child(
                                 div()
@@ -1883,7 +1661,6 @@ impl MrsView {
             .flex()
             .flex_col()
             .child(bar)
-            .children(ai_bar)
             .child(list)
     }
 
@@ -3903,6 +3680,23 @@ impl MrsView {
     pub fn in_mr(&self) -> bool {
         self.open.is_some()
     }
+}
+
+/// O Nitzsche de cada MR (`path!iid`): a chave do estado, a pose e o veredito em texto.
+fn reviewer_poses() -> HashMap<String, (String, crate::agents::Pose, String)> {
+    crate::agents::State::load()
+        .insts
+        .into_iter()
+        .filter(|(_, i)| i.agent == "nitzsche" && !i.info.key.is_empty())
+        .map(|(k, i)| {
+            // o estado em disco não sabe quem está rodando: Work aqui é "revisando"
+            let p = crate::agents::Pose::of(&i, false);
+            (
+                i.info.key.clone(),
+                (k, p, crate::nitzsche::word(&i, p, true)),
+            )
+        })
+        .collect()
 }
 
 fn agent_poses() -> HashMap<String, crate::agents::Pose> {

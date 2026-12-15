@@ -30,6 +30,7 @@ mod mrs_view;
 mod new_feature;
 mod news;
 mod news_view;
+mod nitzsche;
 mod notes;
 mod open_in;
 mod palette;

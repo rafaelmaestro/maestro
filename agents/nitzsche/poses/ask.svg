@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 200 200">
+<defs><clipPath id="nz-clip"><circle cx="100" cy="100" r="92"></circle></clipPath></defs>
+<circle cx="100" cy="100" r="96" fill="#2b2d3a"></circle>
+<g clip-path="url(#nz-clip)">
+<circle cx="100" cy="100" r="92" fill="#363949"></circle>
+<path d="M150 20 C120 40 128 70 160 84 C188 96 196 60 180 36 Z" fill="#3d4053"></path>
+<path d="M24 196 C30 158 60 144 100 144 C140 144 170 158 176 196 Z" fill="#1d1e26"></path>
+<path d="M84 146 L100 178 L116 146 Z" fill="#f2efe6"></path>
+<path d="M84 146 L100 178 L70 196 L64 160 Z" fill="#14151b"></path>
+<path d="M116 146 L100 178 L130 196 L136 160 Z" fill="#14151b"></path>
+<path d="M93 160 L100 167 L107 160 L107 172 L100 166 L93 172 Z" fill="#6272a4"></path>
+<rect x="88" y="122" width="24" height="28" rx="6" fill="#e2c09f"></rect>
+<ellipse cx="60" cy="96" rx="7" ry="11" fill="#eccdae"></ellipse>
+<ellipse cx="140" cy="96" rx="7" ry="11" fill="#eccdae"></ellipse>
+<ellipse cx="100" cy="92" rx="40" ry="47" fill="#f4d9bd"></ellipse>
+<path d="M62 104 C66 124 80 136 100 138 C84 132 70 120 62 104 Z" fill="#e8c6a5"></path>
+<path d="M58 90 C52 52 76 32 104 32 C134 32 152 52 144 88 C140 70 132 60 120 56 C106 51 88 52 76 60 C66 66 60 77 58 90 Z" fill="#4a3424"></path>
+<path d="M58 90 C55 102 57 110 62 114 L64 92 Z" fill="#4a3424"></path>
+<path d="M142 90 C145 102 143 110 138 114 L136 92 Z" fill="#4a3424"></path>
+<path d="M78 46 C92 39 114 39 128 48" fill="none" stroke="#6e5139" stroke-width="2.2" stroke-linecap="round"></path>
+<path d="M72 55 C88 46 116 46 134 57" fill="none" stroke="#6e5139" stroke-width="2.2" stroke-linecap="round"></path>
+<ellipse cx="83" cy="91" rx="12" ry="7" fill="#e3bf9c"></ellipse>
+<ellipse cx="117" cy="91" rx="12" ry="7" fill="#e3bf9c"></ellipse>
+<g display="inline">
+<circle cx="83" cy="92" r="3.8" fill="#1b1b22"></circle><circle cx="84.3" cy="90.7" r="1.1" fill="#f8f8f2"></circle>
+<circle cx="117" cy="92" r="3.8" fill="#1b1b22"></circle><circle cx="118.3" cy="90.7" r="1.1" fill="#f8f8f2"></circle>
+</g>
+<g display="none" fill="none" stroke="#1b1b22" stroke-width="2.6" stroke-linecap="round">
+<path d="M76 92 Q83 96 90 92"></path><path d="M110 92 Q117 96 124 92"></path>
+</g>
+<g display="none" fill="none" stroke="#1b1b22" stroke-width="2.6" stroke-linecap="round">
+<path d="M76 94 Q83 87 90 94"></path><path d="M110 94 Q117 87 124 94"></path>
+</g>
+<path d="M69 82 C77 73 90 72 97 78 L96 84 C88 79 79 80 71 87 Z" fill="#2e1f15"></path>
+<path transform="translate(0 -7) rotate(-8 116 78)" d="M131 82 C123 73 110 72 103 78 L104 84 C112 79 121 80 129 87 Z" fill="#2e1f15"></path>
+<path d="M100 88 C98 100 95 108 97 112 C99 114 103 114 105 112" fill="none" stroke="#c79a76" stroke-width="2.5" stroke-linecap="round"></path>
+<path d="M92 134 Q100 137 108 134" fill="none" stroke="#b9876a" stroke-width="2.4" stroke-linecap="round"></path>
+<path d="M62 121 C64 108 79 103 92 107 C96 108 98 111 100 111 C102 111 104 108 108 107 C121 103 136 108 138 121 C140 132 131 136 122 129 C116 125 110 126 106 129 C103 131 97 131 94 129 C90 126 84 125 78 129 C69 136 60 132 62 121 Z" fill="#4a3424"></path>
+<g fill="none" stroke="#6e5139" stroke-width="1.6" stroke-linecap="round">
+<path d="M72 115 C78 119 83 124 85 129"></path><path d="M82 111 C87 116 90 121 92 127"></path>
+<path d="M128 115 C122 119 117 124 115 129"></path><path d="M118 111 C113 116 110 121 108 127"></path>
+</g>
+<g display="none">
+<g transform="rotate(22 156 128)">
+<rect x="152" y="92" width="8" height="70" rx="3" fill="#c08a58"></rect>
+<rect x="136" y="80" width="40" height="18" rx="3" fill="#a4a7c2"></rect>
+<rect x="136" y="80" width="40" height="5" rx="2" fill="#c9cbe0"></rect>
+</g>
+<ellipse cx="146" cy="156" rx="10" ry="9" fill="#f4d9bd"></ellipse>
+</g>
+</g>
+<circle cx="100" cy="100" r="95" fill="none" stroke="#ffb86c" stroke-width="6"></circle>
+<g display="inline">
+<circle cx="162" cy="40" r="22" fill="#ffb86c" stroke="#2b2d3a" stroke-width="4"></circle>
+<text x="162" y="50" text-anchor="middle" font-family="Georgia,serif" font-size="30" font-weight="700" fill="#1b1b22">?</text>
+</g>
+<g display="none" font-family="Georgia,serif" font-style="italic" fill="#c9cbe0">
+<text x="150" y="56" font-size="22">z</text><text x="166" y="38" font-size="16">z</text>
+</g>
+<g display="none">
+<circle cx="162" cy="40" r="22" fill="#50fa7b" stroke="#2b2d3a" stroke-width="4"></circle>
+<path d="M151 40 L159 48 L174 32" fill="none" stroke="#1b1b22" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></path>
+</g>
+<g display="none">
+<path d="M150 62 C150 62 141 75 141 81 A9 9 0 0 0 159 81 C159 75 150 62 150 62 Z" fill="#8be9fd" stroke="#2b2d3a" stroke-width="3"></path>
+</g>
+</svg>

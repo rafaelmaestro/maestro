@@ -610,7 +610,7 @@ impl Kind for Mergeavel {
             .collect()
     }
 
-    fn items(&self, inst: &Instance, memo: &Value) -> Result<Vec<Item>, String> {
+    fn items(&self, inst: &Instance, memo: &mut Value) -> Result<Vec<Item>, String> {
         let (path, iid, _, _) = data(inst);
         if self.repo(&path).is_none() {
             return Err("sem repo local, não acompanhado".into());
@@ -634,7 +634,7 @@ impl Kind for Mergeavel {
         Ok(dir)
     }
 
-    fn vars(&self, inst: &Instance) -> Vec<(&'static str, String)> {
+    fn vars(&self, inst: &Instance, _: &Value) -> Vec<(&'static str, String)> {
         let (_, _, source, target) = data(inst);
         vec![
             ("ref", inst.reference.clone()),

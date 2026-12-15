@@ -488,6 +488,24 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - Teste real na sessão `maestro-test` (app de verdade, glab e claude falsos, tudo isolado por env): os agentes rodam sozinhos na abertura sem nenhum pane; mascote com o retrato e "Agentes 1"/"Fila 1"; modo Agentes igual ao protótipo; resposta digitada → mesma sessão (`--resume`), commit publicado em `feat` e resposta postada na thread; "Ver no terminal" abriu o workspace e segurou o agente por duas voltas com pendência nova, e ao fechar ele rodou; Pausar segurou por duas voltas; no modo Agentes o mascote não aparece. O `claude` do terminal aberto é o real do zsh de login (parou na pergunta de confiança), como a memória avisa
 - 8.3 conferida no código: o motor não usa `agent.prompt`; o único `pane.send_text` digita `claude --resume` no terminal que o "Ver no terminal" acabou de criar
 
+## Agentes: Nitzsche (revisor)
+
+- [x] Protótipo: Nitzsche no modo Agentes e veredito em "Para revisar", sem a aba "Revisão IA"
+- [x] Identidade: `agents/nitzsche/agent.json` (perfil do revisor de hoje + base de conhecimento), `prompt.md`, retratos
+- [x] Kind `src/nitzsche.rs`: elegíveis, itens por sha, publish pelo gate, Revisar agora e Pular
+- [x] Modo MRs sem a aba IA; migração do `ai-review.json`
+- [x] Verificação: clippy, testes, teste real na sessão `maestro-test`
+- [x] PR com CI verde (#99)
+- E2E (`cargo test e2e -- --ignored --test-threads=1`, glab e claude falsos, remoto `file://`): revisão → aprovação pelo gate; commit novo revisa só o delta (`git diff <sha>...HEAD`); gate segura → "Revise você" com o motivo e um aviso só, sem segurar o agente; Pular tira de "Precisa de você" até o próximo commit
+- Teste real na sessão `maestro-test` (app de verdade, tudo isolado por env): `ai-review.json` virou memória e sumiu (o !8 aprovado apareceu "aprovou"); o !7 revisado sozinho na abertura, 👀 posto e tirado, mascote e Fila com o retrato do Nitzsche; modo Agentes como o protótipo (nome do agente em cada card, Revise você com "Abrir o MR", checklist Diff/Contexto/Comentários/Aprovação, Revisar agora e Pular); Pular → "pulado" e Fila 0; "Para revisar" com retrato e veredito, e o clique abre o detalhe; Revisar agora no aprovado → revisão inteira, "revisando" e botões apagados
+- [x] Protótipo: barra "Pausar o Nitzsche" no topo do modo Agentes e "Ver relatório" no detalhe
+- [x] Pausar o Nitzsche (grava só o `enabled`, sem reescrever o resto da config): pausado lê os MRs, não roda nem aprova, guarda a memória; "Revisar agora" roda mesmo assim; retomar não revisa de novo
+- [x] Ver relatório: a gaveta "Revisão Claude" com o relatório salvo (checks, afirmações, achados → rascunhos na sha revisada)
+- [x] Avisos de "pediu mudanças", "pedi para resolverem as threads" e "tirei minha aprovação"
+- [x] "na fila" × "revisando" ao vivo em "Para revisar" (o modo Agentes manda os vereditos ao modo MRs)
+- Teste real (2ª rodada, `maestro-test`): revisando ao vivo em Para revisar; pediu mudanças → comentário publicado e aviso; Ver relatório abriu a gaveta; Pausar → `enabled: false`, cards "pausado"; reiniciar pausado manteve a memória; Revisar agora rodou pausado; Retomar não revisou de novo
+- Desvios: revisão que falha tenta de novo na volta seguinte e trava depois de 3 (antes esperava 1 h; vale também para o Mergeável, que antes tentava sem limite); até 3 revisões em paralelo, com o preparo da worktree em fila; o `daily_budget` da config deixou de valer (conta o teto do dia dos agentes); o `backfill` e o recheck de "confiança baixa" (estado antigo) saíram; entrada migrada de MR que não está na inbox na primeira volta se perde. O 👀 sai depois de toda execução; SQL negado pelo hook entra no histórico como "negado: …"
+
 ## Backlog (não entra sem decisão)
 
 - Conflitos entre features (ripwire branch conflicts)

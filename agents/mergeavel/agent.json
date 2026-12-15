@@ -1,7 +1,7 @@
 {
   "name": "mergeavel",
   "title": "Mergeável",
-  "role": "Agente dos seus MRs · estrategista de merges",
+  "role": "seus MRs · estrategista de merges",
   "color": "#8be9fd",
   "isolation": "restricted",
   "tools": ["Read", "Edit", "Write", "Grep", "Glob", "Bash"],

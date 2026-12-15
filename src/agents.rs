@@ -278,7 +278,7 @@ impl Pose {
     pub fn of(i: &Inst, running: bool) -> Pose {
         if i.stuck.is_some() {
             Pose::Stuck
-        } else if i.ask.is_some() {
+        } else if i.ask.is_some() || i.user_open().is_some() {
             Pose::Ask
         } else if running || (!i.paused && i.items.iter().any(Item::open_for_agent)) {
             Pose::Work
@@ -305,19 +305,50 @@ pub trait Kind: Send + Sync {
     fn portrait(&self, pose: Pose) -> &'static [u8];
     fn template(&self) -> &str;
     fn instances(&self) -> Vec<Instance>;
-    /// Bloqueia (rede): chamar fora da thread da UI.
-    fn items(&self, inst: &Instance, memo: &Value) -> Result<Vec<Item>, String>;
+    /// Bloqueia (rede): chamar fora da thread da UI. O que mudar em `memo` vale se ninguém mexeu nele no meio.
+    fn items(&self, inst: &Instance, memo: &mut Value) -> Result<Vec<Item>, String>;
     fn workspace(&self, inst: &Instance) -> Result<PathBuf, String>;
-    /// As variáveis do `prompt.md` além de `{{items}}` e `{{answer}}`.
-    fn vars(&self, inst: &Instance) -> Vec<(&'static str, String)>;
+    /// As variáveis do `prompt.md` além de `{{items}}` e `{{answer}}`. Roda com o estado travado: sem rede.
+    fn vars(&self, inst: &Instance, memo: &Value) -> Vec<(&'static str, String)>;
     /// Executa o que a execução pediu, com as regras do tipo; devolve as linhas do histórico.
     fn publish(&self, inst: &Instance, dir: &Path, out: &Output, memo: &mut Value) -> Vec<String>;
     fn gone(&self, inst: &Instance);
+    /// A palavra do estado no card e no aviso.
+    fn word(&self, _i: &Inst, pose: Pose, _running: bool) -> String {
+        pose.word().into()
+    }
+    /// Pronto vira aviso e item da Fila.
+    fn ready_notifies(&self) -> bool {
+        true
+    }
+    /// Sem isto, o tipo fica parado na volta: nem lê, nem roda, nem perde instâncias (lista ainda não lida, desligado).
+    fn active(&self) -> bool {
+        true
+    }
+    /// Lê os itens mas não roda (o "Pausar o Nitzsche").
+    fn paused(&self) -> bool {
+        false
+    }
+    /// Roda mesmo com o tipo parado ou pausado ("Revisar agora").
+    fn forced(&self, _i: &Inst) -> bool {
+        false
+    }
+    /// Depois de toda execução, deu certo ou não (limpar o que o `workspace` deixou no MR).
+    fn finished(&self, _inst: &Instance) {}
+    /// Botões extras do detalhe.
+    fn actions(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Aplica um botão de `actions` na instância; devolve o texto do toast.
+    fn act(&self, _name: &str, _i: &mut Inst) -> Option<String> {
+        None
+    }
 }
 
 pub fn render_prompt(
     kind: &dyn Kind,
     inst: &Instance,
+    memo: &Value,
     items: &[Item],
     answer: Option<&str>,
 ) -> String {
@@ -340,7 +371,7 @@ pub fn render_prompt(
             },
         )
         .replace("{{answer}}", &answer);
-    for (k, v) in kind.vars(inst) {
+    for (k, v) in kind.vars(inst, memo) {
         p = p.replace(&format!("{{{{{k}}}}}"), &v);
     }
     p
@@ -380,7 +411,14 @@ impl Inst {
     }
 
     pub fn needs_user(&self) -> bool {
-        self.ask.is_some() || self.stuck.is_some()
+        self.ask.is_some() || self.stuck.is_some() || self.user_open().is_some()
+    }
+
+    /// Um item que só o usuário fecha ("Revise você"): sem caixa de resposta, não segura o agente.
+    pub fn user_open(&self) -> Option<&Item> {
+        self.items
+            .iter()
+            .find(|i| i.owner == Owner::User && i.status != Status::Ok)
     }
 
     /// "Tentar de novo": esquece as falhas e o travamento.
@@ -399,6 +437,8 @@ pub struct State {
     pub spent: f64,
     /// teto do dia aumentado pelo usuário (no lugar do `MAESTRO_AGENTS_DAILY`)
     pub daily_cap: Option<f64>,
+    /// o gasto do dia por agente (a barra do Nitzsche)
+    pub spent_by: BTreeMap<String, f64>,
     pub insts: BTreeMap<String, Inst>,
 }
 
@@ -445,11 +485,13 @@ pub enum Event {
     NeedsUser(String),
     Ready(String),
     Gone(String),
+    /// um aviso que o tipo pediu no `publish` (`memo.notify`)
+    Notice(String, String),
 }
 
 /// Uma volta: instâncias e itens de cada tipo, contas de falha, prontas e sumidas. Bloqueia (rede).
 /// O que cada instância viva tem agora; o resultado de `items` vem com a chave do estado.
-pub type Fetched = Vec<(String, Instance, Result<Vec<Item>, String>)>;
+pub type Fetched = Vec<(String, Instance, Result<Vec<Item>, String>, Value, Value)>;
 
 /// A memória de cada instância, para ler o GitLab sem segurar o estado.
 pub fn memos(st: &State) -> BTreeMap<String, Value> {
@@ -466,9 +508,10 @@ pub fn collect(kind: &dyn Kind, memos: &BTreeMap<String, Value>) -> Fetched {
         .into_iter()
         .map(|inst| {
             let key = State::key(name, &inst.key);
-            let memo = memos.get(&key).cloned().unwrap_or(Value::Null);
-            let items = kind.items(&inst, &memo);
-            (key, inst, items)
+            let before = memos.get(&key).cloned().unwrap_or(Value::Null);
+            let mut memo = before.clone();
+            let items = kind.items(&inst, &mut memo);
+            (key, inst, items, before, memo)
         })
         .collect()
 }
@@ -482,7 +525,7 @@ pub fn apply(
 ) -> (Vec<Event>, Vec<Instance>) {
     let def = kind.def();
     let mut events = vec![];
-    let keys: Vec<&String> = fetched.iter().map(|(k, _, _)| k).collect();
+    let keys: Vec<&String> = fetched.iter().map(|(k, ..)| k).collect();
     let gone_keys: Vec<String> = st
         .insts
         .iter()
@@ -496,10 +539,14 @@ pub fn apply(
             events.push(Event::Gone(k));
         }
     }
-    for (key, inst, items) in fetched {
+    for (key, inst, items, before, memo) in fetched {
         let e = st.insts.entry(key.clone()).or_default();
         e.agent = def.name.clone();
         e.info = inst;
+        if memo != before && e.memo == before && !running.contains(&key) {
+            e.memo = memo;
+        }
+        let needed = e.needs_user();
         match items {
             Ok(items) => {
                 e.items = items;
@@ -511,17 +558,18 @@ pub fn apply(
             }
         }
         if !running.contains(&key) {
-            let was_stuck = e.stuck.is_some();
             account(e, def.max_failures);
-            if !was_stuck && e.stuck.is_some() {
-                events.push(Event::NeedsUser(key.clone()));
-            }
+        }
+        if !needed && e.needs_user() {
+            events.push(Event::NeedsUser(key.clone()));
         }
         if e.ready() {
             if !e.ready_notified {
                 e.ready_notified = true;
-                e.log("pronto para o merge, avisei você");
-                events.push(Event::Ready(key.clone()));
+                if kind.ready_notifies() {
+                    e.log("pronto para o merge, avisei você");
+                    events.push(Event::Ready(key.clone()));
+                }
             }
         } else if e.items.iter().any(|i| i.status != Status::Ok) {
             e.ready_notified = false;
@@ -624,6 +672,7 @@ pub fn due(
     if st.day != day {
         st.day = day;
         st.spent = 0.;
+        st.spent_by.clear();
     }
     if st.spent >= st.daily_cap.unwrap_or(lim.daily_usd) {
         return vec![];
@@ -682,7 +731,7 @@ pub fn start_with(kind: &dyn Kind, st: &mut State, key: &str, dir: PathBuf) -> R
     let (mcp_cfg, missing) = def.mcp_config(&user);
     std::fs::write(&settings, def.settings(&dir).to_string()).map_err(|e| e.to_string())?;
     std::fs::write(&mcp, mcp_cfg.to_string()).map_err(|e| e.to_string())?;
-    let prompt = render_prompt(kind, &i.info, &i.items, i.answer.as_deref());
+    let prompt = render_prompt(kind, &i.info, &i.memo, &i.items, i.answer.as_deref());
     let e = st.insts.get_mut(key).ok_or("instância sumiu")?;
     e.last_sent = e
         .items
@@ -709,18 +758,41 @@ pub fn start_with(kind: &dyn Kind, st: &mut State, key: &str, dir: PathBuf) -> R
     })
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outcome {
     pub session: Option<String>,
     pub cost: f64,
     pub text: String,
     pub budget: bool,
     pub failed: Option<String>,
+    /// ferramentas negadas por permissão ou hook (o SQL de escrita do revisor)
+    pub denied: Vec<String>,
+}
+
+/// Um `tool_result` com erro de permissão ou de hook: a negação vira linha do histórico.
+fn denial(v: &Value) -> Vec<String> {
+    v["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["type"] == "tool_result" && c["is_error"] == true)
+        .filter_map(|c| match &c["content"] {
+            Value::String(t) => Some(t.clone()),
+            Value::Array(a) => a.iter().find_map(|x| x["text"].as_str().map(String::from)),
+            _ => None,
+        })
+        .filter(|t| {
+            let l = t.to_lowercase();
+            l.contains("hook") || l.contains("denied") || l.contains("permission")
+        })
+        .map(|t| t.chars().take(160).collect())
+        .collect()
 }
 
 /// Lê o stream-json; `on_step` recebe cada ferramenta usada (a linha "agora" da UI).
 fn read_stream(out: impl Read, on_step: &dyn Fn(String)) -> Option<Outcome> {
     let mut res = None;
+    let mut denied = vec![];
     for line in BufReader::new(out).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -731,6 +803,7 @@ fn read_stream(out: impl Read, on_step: &dyn Fn(String)) -> Option<Outcome> {
                     on_step(t);
                 }
             }
+            Some("user") => denied.extend(denial(&v)),
             Some("result") => {
                 let budget = v["subtype"].as_str().is_some_and(|s| s.contains("budget"));
                 let failed = (v["is_error"] == true || v["subtype"] != "success").then(|| {
@@ -749,6 +822,7 @@ fn read_stream(out: impl Read, on_step: &dyn Fn(String)) -> Option<Outcome> {
                     text,
                     budget,
                     failed,
+                    denied: std::mem::take(&mut denied),
                 });
             }
             _ => {}
@@ -849,13 +923,16 @@ pub fn settle(
         return (events, None);
     };
     let o = match res {
+        // `last_sent` fica: o que seguir aberto conta como falha e trava depois de `max_failures`
         Err(err) => {
             e.log(format!("a execução falhou: {err}"));
-            e.last_sent.clear();
             return (events, None);
         }
         Ok(o) => o,
     };
+    for d in &o.denied {
+        e.log(format!("negado: {d}"));
+    }
     if o.session.is_some() {
         e.session = o.session.clone();
     }
@@ -872,7 +949,6 @@ pub fn settle(
         events.push(Event::NeedsUser(key.into()));
     } else if let Some(f) = o.failed {
         e.log(format!("a execução falhou: {f} · {cost}"));
-        e.last_sent.clear();
     } else {
         let out = match kind.def().output {
             OutputKind::Block => Output::parse(&o.text),
@@ -898,6 +974,7 @@ pub fn settle(
         }
     }
     st.spent += o.cost;
+    *st.spent_by.entry(kind.def().name.clone()).or_default() += o.cost;
     (events, publish)
 }
 
@@ -907,22 +984,24 @@ pub fn conclude(st: &mut State, key: &str, p: ToPublish, lines: Vec<String>) -> 
         return vec![];
     };
     let mut memo = p.memo;
+    let mut events = vec![];
     if let Some(m) = memo.as_object_mut() {
         m.remove("sent");
+        if let Some(Value::String(n)) = m.remove("notify") {
+            events.push(Event::Notice(key.into(), n));
+        }
     }
     e.memo = memo;
     e.log(format!("execução terminou · {}", p.cost));
     for l in lines {
         e.log(l);
     }
-    match p.out.ask {
-        Some(a) => {
-            e.ask = Some(a);
-            e.last_sent.clear();
-            vec![Event::NeedsUser(key.into())]
-        }
-        None => vec![],
+    if let Some(a) = p.out.ask {
+        e.ask = Some(a);
+        e.last_sent.clear();
+        events.push(Event::NeedsUser(key.into()));
     }
+    events
 }
 
 /// O fim inteiro de uma vez (testes e uso sem estado compartilhado).
@@ -1025,32 +1104,6 @@ mod tests {
         assert!(has(&["--json-schema", r#"{"type":"object"}"#]));
         assert!(!a.contains(&"--strict-mcp-config".into()));
         assert!(has(&["--permission-mode", "dontAsk"]));
-    }
-
-    #[test]
-    fn reviewer_profile_matches_today() {
-        let r = AgentDef {
-            isolation: Isolation::User,
-            tools: "Read,Grep,Glob,Bash,Skill,Agent"
-                .split(',')
-                .map(String::from)
-                .collect(),
-            ..AgentDef::default()
-        };
-        let a = r.command(Path::new("s"), Path::new("m"), None);
-        let today = crate::mrs::claude_args(None, None);
-        for flag in ["--setting-sources", "--tools"] {
-            let at = |v: &[String]| {
-                v.iter()
-                    .position(|x| x == flag)
-                    .map(|p| v.get(p + 1).cloned())
-            };
-            assert_eq!(at(&a), at(&today), "{flag}");
-        }
-        assert!(
-            a.contains(&"--strict-mcp-config".into())
-                && today.contains(&"--strict-mcp-config".into())
-        );
     }
 
     #[test]
@@ -1169,7 +1222,7 @@ mod tests {
         fn instances(&self) -> Vec<Instance> {
             self.insts.lock().unwrap().clone()
         }
-        fn items(&self, _: &Instance, memo: &Value) -> Result<Vec<Item>, String> {
+        fn items(&self, _: &Instance, memo: &mut Value) -> Result<Vec<Item>, String> {
             let mut v = self.items.lock().unwrap().clone();
             if memo["reviewed"] == true {
                 v.retain(|i| i.id != "review");
@@ -1179,12 +1232,13 @@ mod tests {
         fn workspace(&self, _: &Instance) -> Result<PathBuf, String> {
             Ok(std::env::temp_dir())
         }
-        fn vars(&self, i: &Instance) -> Vec<(&'static str, String)> {
+        fn vars(&self, i: &Instance, _: &Value) -> Vec<(&'static str, String)> {
             vec![("ref", i.reference.clone())]
         }
         fn publish(&self, _: &Instance, _: &Path, out: &Output, memo: &mut Value) -> Vec<String> {
             if memo["sent"] == json!(["review"]) {
                 memo["reviewed"] = json!(true);
+                memo["notify"] = json!("revisei");
             }
             out.replies
                 .iter()
@@ -1217,8 +1271,7 @@ mod tests {
             session: Some("s1".into()),
             cost: 0.5,
             text: text.into(),
-            budget: false,
-            failed: None,
+            ..Outcome::default()
         })
     }
 
@@ -1254,8 +1307,10 @@ mod tests {
             Path::new("/tmp"),
             ok("```maestro\n{\"replies\":[{\"thread\":\"t\",\"body\":\"b\"}]}\n```"),
         );
-        assert!(ev.is_empty());
+        assert_eq!(ev, vec![Event::Notice("f:g/p!1".into(), "revisei".into())]);
+        assert_eq!(st.spent_by["f"], 0.5);
         let i = &st.insts["f:g/p!1"];
+        assert!(i.memo.get("notify").is_none());
         assert_eq!((i.session.as_deref(), i.cost), (Some("s1"), 0.5));
         assert!(i.history.iter().any(|h| h.1 == "respondi t"));
         refresh(&k, &mut st, &none);
@@ -1322,6 +1377,74 @@ mod tests {
     }
 
     #[test]
+    fn user_item_needs_you_without_holding_the_agent() {
+        let k = fake();
+        let lim = Limits {
+            parallel: 3,
+            daily_usd: 20.,
+        };
+        let none = HashSet::new();
+        let mut st = State::default();
+        *k.items.lock().unwrap() = vec![item("decision", Owner::User, Status::Bad)];
+        let key = "f:g/p!1".to_string();
+        assert_eq!(
+            refresh(&k, &mut st, &none),
+            vec![Event::NeedsUser(key.clone())]
+        );
+        assert!(refresh(&k, &mut st, &none).is_empty(), "avisa uma vez");
+        let i = &st.insts[&key];
+        assert!(i.needs_user() && Pose::of(i, false) == Pose::Ask);
+        *k.items.lock().unwrap() = vec![
+            item("decision", Owner::User, Status::Bad),
+            item("review:s2", Owner::Agent, Status::Bad),
+        ];
+        refresh(&k, &mut st, &none);
+        assert_eq!(
+            due(&mut st, &none, &none, &lim),
+            vec![key],
+            "commit novo roda mesmo esperando você"
+        );
+    }
+
+    #[test]
+    fn failed_runs_count_and_stick() {
+        let k = fake();
+        let lim = Limits {
+            parallel: 3,
+            daily_usd: 20.,
+        };
+        let none = HashSet::new();
+        let mut st = State::default();
+        *k.items.lock().unwrap() = vec![item("review:s1", Owner::Agent, Status::Bad)];
+        refresh(&k, &mut st, &none);
+        for _ in 0..3 {
+            let key = due(&mut st, &none, &none, &lim).remove(0);
+            start(&k, &mut st, &key).unwrap();
+            let failed = Ok(Outcome {
+                failed: Some("caiu".into()),
+                ..Outcome::default()
+            });
+            finish(&k, &mut st, &key, Path::new("/tmp"), failed);
+            refresh(&k, &mut st, &none);
+        }
+        assert!(st.insts["f:g/p!1"].stuck.is_some());
+        assert!(
+            due(&mut st, &none, &none, &lim).is_empty(),
+            "travou: não roda de novo"
+        );
+    }
+
+    #[test]
+    fn denied_tool_goes_to_history() {
+        let line = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","is_error":true,"content":"PreToolUse:mcp__dbx__dbx_execute_query hook error: `update` não é de leitura"},
+            {"type":"tool_result","is_error":true,"content":"exit code 1"}]}});
+        let d = denial(&line);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].contains("não é de leitura"));
+    }
+
+    #[test]
     fn limits_pause_taken_budget() {
         let k = fake();
         let none = HashSet::new();
@@ -1375,11 +1498,10 @@ mod tests {
             &key,
             Path::new("/tmp"),
             Ok(Outcome {
-                session: None,
                 cost: 2.0,
-                text: String::new(),
                 budget: true,
                 failed: Some("budget".into()),
+                ..Outcome::default()
             }),
         );
         assert_eq!(ev, vec![Event::NeedsUser(key.clone())]);

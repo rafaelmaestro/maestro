@@ -15,6 +15,7 @@ use crate::{
     herdr::Herdr,
     mergeavel::Mergeavel,
     mrs::Row,
+    nitzsche::Nitzsche,
     sidebar::{AttItem, Go},
     theme::Theme,
 };
@@ -27,6 +28,8 @@ pub enum Event {
     Changed,
     /// (chave da instância, pergunta ou pronto, título do aviso, texto)
     Notify(String, bool, String, String),
+    /// "Ver relatório" do Nitzsche: (`path!iid`, relatório, sha revisada, custo)
+    Report(String, crate::mrs::Report, String, f64),
 }
 
 /// O PNG de uma pose, decodificado uma vez por processo.
@@ -69,6 +72,7 @@ pub fn portrait(t: &Theme, bytes: &'static [u8], p: Pose, size: f32) -> Div {
 
 pub struct AgentsView {
     mergeavel: Arc<Mergeavel>,
+    nitzsche: Arc<Nitzsche>,
     kinds: Vec<Arc<dyn Kind>>,
     state: Arc<Mutex<State>>,
     snap: State,
@@ -79,6 +83,8 @@ pub struct AgentsView {
     sel: Option<String>,
     seen: HashSet<String>,
     hist: bool,
+    /// a revisão automática ligada (`enabled` do `ai-review.json`): "Pausar o Nitzsche"
+    nz_on: bool,
     answer: Entity<TextField>,
     herdr: Option<Arc<Herdr>>,
     focus: FocusHandle,
@@ -91,7 +97,8 @@ impl EventEmitter<Event> for AgentsView {}
 impl AgentsView {
     pub fn new(theme: Theme, herdr: Option<Arc<Herdr>>, cx: &mut Context<Self>) -> Self {
         let mergeavel = Arc::new(Mergeavel::new());
-        let kinds: Vec<Arc<dyn Kind>> = vec![mergeavel.clone()];
+        let nitzsche = Arc::new(Nitzsche::new());
+        let kinds: Vec<Arc<dyn Kind>> = vec![mergeavel.clone(), nitzsche.clone()];
         let old = std::env::var_os("MAESTRO_MR_WATCH").map_or_else(
             || {
                 std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
@@ -100,7 +107,8 @@ impl AgentsView {
             std::path::PathBuf::from,
         );
         let _ = std::fs::remove_file(old);
-        let state = State::load();
+        let mut state = State::load();
+        crate::nitzsche::migrate(&mut state);
         let answer =
             cx.new(|cx| TextField::new(theme.clone(), "", "Sua resposta…", false, false, cx));
         cx.subscribe(&answer, |this, _, e: &FieldEvent, cx| {
@@ -111,6 +119,7 @@ impl AgentsView {
         .detach();
         Self {
             mergeavel,
+            nitzsche,
             kinds,
             snap: state.clone(),
             state: Arc::new(Mutex::new(state)),
@@ -121,6 +130,7 @@ impl AgentsView {
             sel: None,
             seen: HashSet::new(),
             hist: false,
+            nz_on: crate::ai_review::Config::load().enabled,
             answer,
             herdr,
             focus: cx.focus_handle(),
@@ -170,11 +180,14 @@ impl AgentsView {
                     text: format!("{title} · {}: {}", i.info.reference, self.line(k, i)),
                     go: Go::Agent(k.clone()),
                 });
-            } else if i.ready() && !self.seen.contains(k) {
+            } else if i.ready()
+                && !self.seen.contains(k)
+                && Self::kind(&self.kinds, &i.agent).is_some_and(|k| k.ready_notifies())
+            {
                 q.push(AttItem {
                     p: 2,
                     tag: "agente",
-                    text: format!("{title} · {} pronto para o merge", i.info.reference),
+                    text: format!("{title} · {} {}", i.info.reference, self.word(k, i)),
                     go: Go::Agent(k.clone()),
                 });
             }
@@ -191,9 +204,10 @@ impl AgentsView {
 
     fn emit_events(&mut self, events: Vec<Ev>, cx: &mut Context<Self>) {
         for e in events {
-            let (key, ask) = match e {
-                Ev::NeedsUser(k) => (k, true),
-                Ev::Ready(k) => (k, false),
+            let (key, ask, notice) = match e {
+                Ev::NeedsUser(k) => (k, true, None),
+                Ev::Ready(k) => (k, false, None),
+                Ev::Notice(k, n) => (k, false, Some(n)),
                 Ev::Gone(_) => continue,
             };
             let Some(i) = self.snap.insts.get(&key) else {
@@ -205,9 +219,13 @@ impl AgentsView {
                 i.ask
                     .clone()
                     .or_else(|| i.stuck.clone())
+                    .or_else(|| {
+                        i.user_open()
+                            .map(|x| format!("{}: {}", self.word(&key, i), x.detail))
+                    })
                     .unwrap_or_default()
             } else {
-                "pronto para o merge".into()
+                notice.unwrap_or_else(|| self.word(&key, i))
             };
             cx.emit(Event::Notify(
                 key.clone(),
@@ -219,8 +237,22 @@ impl AgentsView {
     }
 
     /// Uma volta do heartbeat: a inbox "Meus" chega do polling de 60 s.
-    pub fn tick(&mut self, me: String, rows: Vec<Row>, cx: &mut Context<Self>) {
+    /// `review`: "Para revisar" e o grupo (o Nitzsche); `None` quando a leitura falhou.
+    pub fn tick(
+        &mut self,
+        me: String,
+        rows: Vec<Row>,
+        review: Option<Vec<Row>>,
+        cx: &mut Context<Self>,
+    ) {
         self.mergeavel.set_rows(&me, rows);
+        self.nitzsche.set_rows(review);
+        self.nz_on = crate::ai_review::Config::load().enabled;
+        self.round(cx);
+    }
+
+    /// Lê os itens de todos e roda o que estiver devido (a volta do heartbeat, ou logo depois de uma execução).
+    fn round(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -241,7 +273,8 @@ impl AgentsView {
                         taken.retain(|_, p| panes.contains(p.as_str()));
                     }
                     let memos = agents::memos(&state.lock().unwrap());
-                    let fetched: Vec<_> = kinds
+                    let active: Vec<_> = kinds.iter().filter(|k| k.active()).cloned().collect();
+                    let fetched: Vec<_> = active
                         .iter()
                         .map(|k| agents::collect(k.as_ref(), &memos))
                         .collect();
@@ -250,17 +283,14 @@ impl AgentsView {
                     let mut gone = vec![];
                     let keys = {
                         let mut st = state.lock().unwrap();
-                        for (k, f) in kinds.iter().zip(fetched) {
+                        for (k, f) in active.iter().zip(fetched) {
                             let (e, g) = agents::apply(k.as_ref(), &mut st, f, &run);
                             events.extend(e);
                             gone.extend(g.into_iter().map(|i| (k.clone(), i)));
                         }
-                        let keys = agents::due(
-                            &mut st,
-                            &run,
-                            &taken.keys().cloned().collect(),
-                            &Limits::from_env(),
-                        );
+                        let mut hold: HashSet<String> = taken.keys().cloned().collect();
+                        hold.extend(Self::held(&kinds, &st));
+                        let keys = agents::due(&mut st, &run, &hold, &Limits::from_env());
                         st.save();
                         keys
                     };
@@ -281,14 +311,25 @@ impl AgentsView {
         .detach();
     }
 
+    /// As instâncias de tipos parados nesta volta (`Kind::active`) ou pausados: não rodam.
+    fn held(kinds: &[Arc<dyn Kind>], st: &State) -> Vec<String> {
+        let off: Vec<&Arc<dyn Kind>> = kinds.iter().filter(|k| !k.active() || k.paused()).collect();
+        st.insts
+            .iter()
+            .filter(|(_, i)| off.iter().any(|k| k.def().name == i.agent && !k.forced(i)))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Roda o que está devido sem reler o GitLab (depois de uma resposta ou de "Tentar de novo").
     fn kick(&mut self, cx: &mut Context<Self>) {
         let keys = {
             let run = self.running.lock().unwrap().clone();
-            let taken: HashSet<String> = self.taken.keys().cloned().collect();
+            let mut taken: HashSet<String> = self.taken.keys().cloned().collect();
             let Ok(mut st) = self.state.try_lock() else {
                 return;
             };
+            taken.extend(Self::held(&self.kinds, &st));
             let k = agents::due(&mut st, &run, &taken, &Limits::from_env());
             st.save();
             k
@@ -335,7 +376,13 @@ impl AgentsView {
                     .background_executor()
                     .spawn(async move {
                         let info = state.lock().unwrap().insts.get(&k2).map(|i| i.info.clone());
+                        let done = |k: &dyn Kind| {
+                            if let Some(i) = &info {
+                                k.finished(i);
+                            }
+                        };
                         let job = info
+                            .clone()
                             .ok_or_else(|| "instância sumiu".to_string())
                             .and_then(|i| kind.workspace(&i))
                             .and_then(|dir| {
@@ -351,6 +398,8 @@ impl AgentsView {
                                     i.last_sent.clear();
                                 }
                                 st.save();
+                                drop(st);
+                                done(kind.as_ref());
                                 return (vec![], None);
                             }
                         };
@@ -383,6 +432,7 @@ impl AgentsView {
                                 lines,
                             ));
                         }
+                        done(kind.as_ref());
                         let st = state.lock().unwrap();
                         let toast = st.insts.get(&k2).map(|i| {
                             format!(
@@ -407,6 +457,8 @@ impl AgentsView {
                         cx.emit(Event::Toast(t));
                     }
                     this.emit_events(events, cx);
+                    // sem isto o card fica com os itens de antes da execução até a próxima volta
+                    this.round(cx);
                 });
             })
             .detach();
@@ -469,6 +521,134 @@ impl AgentsView {
             self.answer.update(cx, |a, cx| a.set(String::new(), cx));
         } else if i.stuck.is_some() {
             self.edit(&key, Inst::retry, cx);
+        } else if i.user_open().is_some() {
+            return self.open_web(cx);
+        }
+        self.kick(cx);
+    }
+
+    fn toggle_nitzsche(&mut self, cx: &mut Context<Self>) {
+        let on = !crate::ai_review::Config::load().enabled;
+        if let Err(e) = crate::ai_review::Config::set_enabled(on) {
+            return cx.emit(Event::Toast(format!("Não consegui gravar a config: {e}")));
+        }
+        self.nz_on = on;
+        cx.emit(Event::Toast(if on {
+            "Nitzsche retomado".into()
+        } else {
+            "Nitzsche pausado: nenhum MR é revisado sozinho".into()
+        }));
+        self.sync(cx);
+        self.kick(cx);
+    }
+
+    fn show_report(&mut self, cx: &mut Context<Self>) {
+        let Some(i) = self
+            .current()
+            .and_then(|k| self.snap.insts.get(&k).cloned())
+        else {
+            return;
+        };
+        let e: crate::ai_review::Entry = serde_json::from_value(i.memo.clone()).unwrap_or_default();
+        let Some(mut rep) = e.report else {
+            return cx.emit(Event::Toast("O Nitzsche ainda não revisou este MR".into()));
+        };
+        // só exibição: o veredito que virou aprovação de verdade nesta sha
+        if e.approved_sha.as_deref() == Some(e.sha.as_str()) {
+            rep.verdict = "approved".into();
+        }
+        cx.emit(Event::Report(i.info.key.clone(), rep, e.sha, i.cost));
+    }
+
+    /// O Nitzsche de cada MR (`path!iid`) para "Para revisar": chave do estado, pose e veredito.
+    pub fn reviewers(&self) -> HashMap<String, (String, Pose, String)> {
+        self.snap
+            .insts
+            .iter()
+            .filter(|(_, i)| i.agent == "nitzsche" && !i.info.key.is_empty())
+            .map(|(k, i)| {
+                (
+                    i.info.key.clone(),
+                    (k.clone(), self.pose(k, i), self.word(k, i)),
+                )
+            })
+            .collect()
+    }
+
+    /// A barra do topo: o Nitzsche ligado (quantos revisando, gasto do dia) ou pausado, e o botão.
+    fn nitzsche_bar(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme.clone();
+        let on = self.nz_on;
+        let revising = self
+            .running
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.starts_with("nitzsche:"))
+            .count();
+        let spent = (self.snap.day == agents::today())
+            .then(|| self.snap.spent_by.get("nitzsche").copied())
+            .flatten()
+            .unwrap_or_default();
+        let p = if on { Pose::Work } else { Pose::Sleep };
+        let pink = self
+            .kinds
+            .iter()
+            .find(|k| k.def().name == "nitzsche")
+            .and_then(|k| u32::from_str_radix(k.def().color.trim_start_matches('#'), 16).ok())
+            .map_or(t.accent, |c| rgb(c).into());
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(10.))
+            .mb(px(8.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if on { t.line } else { t.orange })
+            .text_size(px(13.))
+            .child(portrait(&t, crate::nitzsche::portrait(p), p, 22.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(pink).child("Nitzsche"))
+            .child(div().flex_1().min_w_0().truncate().text_color(t.muted).child(if on {
+                format!(
+                    "Revisa sozinho os MRs de Para revisar e do grupo · {revising} revisando · hoje {}",
+                    money(spent)
+                )
+            } else {
+                "Pausado: nenhum MR de Para revisar ou do grupo é revisado sozinho. A memória de cada um fica.".into()
+            }))
+            .child(
+                button(
+                    &t,
+                    "ag-nz",
+                    if on { "Pausar o Nitzsche" } else { "Retomar o Nitzsche" },
+                    !on,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_nitzsche(cx))),
+            )
+    }
+
+    /// Um botão extra do tipo ("Revisar agora", "Pular").
+    fn kind_action(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        let Some(key) = self.current() else { return };
+        if self.running.lock().unwrap().contains(&key) {
+            return cx.emit(Event::Toast(
+                "O agente está rodando: espere a execução terminar".into(),
+            ));
+        }
+        let Some(kind) = self
+            .snap
+            .insts
+            .get(&key)
+            .and_then(|i| Self::kind(&self.kinds, &i.agent))
+        else {
+            return;
+        };
+        let mut msg = None;
+        self.edit(&key, |i| msg = kind.act(name, i), cx);
+        if let Some(m) = msg {
+            cx.emit(Event::Toast(m));
         }
         self.kick(cx);
     }
@@ -610,6 +790,29 @@ impl AgentsView {
         Self::kind(&self.kinds, &i.agent).map_or(&[], |k| k.portrait(p))
     }
 
+    fn word(&self, key: &str, i: &Inst) -> String {
+        let running = self.running.lock().unwrap().contains(key);
+        let forced = Self::kind(&self.kinds, &i.agent).is_some_and(|k| k.forced(i));
+        if i.agent == "nitzsche" && !self.nz_on && !running && !forced {
+            return "pausado".into();
+        }
+        let p = Pose::of(i, running);
+        Self::kind(&self.kinds, &i.agent).map_or_else(|| p.word().into(), |k| k.word(i, p, running))
+    }
+
+    /// O nome do agente na cor dele (o "· Nitzsche" do card).
+    fn name_of(&self, i: &Inst) -> (String, Hsla) {
+        Self::kind(&self.kinds, &i.agent).map_or_else(
+            || (String::new(), self.theme.muted),
+            |k| {
+                let d = k.def();
+                let c = u32::from_str_radix(d.color.trim_start_matches('#'), 16)
+                    .map_or(self.theme.cyan, |c| rgb(c).into());
+                (d.title.clone(), c)
+            },
+        )
+    }
+
     fn line(&self, key: &str, i: &Inst) -> String {
         if let Some(e) = &i.error {
             return e.clone();
@@ -620,19 +823,21 @@ impl AgentsView {
         if let Some(s) = &i.stuck {
             return s.clone();
         }
+        if let Some(u) = i.user_open() {
+            return u.detail.clone();
+        }
         if let Some(n) = self.now.lock().unwrap().get(key) {
             return n.clone();
         }
         if i.paused {
             return "pausado por você".into();
         }
-        let p = self.pose(key, i);
         i.items
             .iter()
             .find(|x| x.open_for_agent())
             .or_else(|| i.items.iter().find(|x| x.status != Status::Ok))
             .map_or_else(
-                || p.word().to_string(),
+                || self.word(key, i),
                 |x| format!("{}: {}", x.label, x.detail),
             )
     }
@@ -645,12 +850,25 @@ impl AgentsView {
         let ask = i
             .ask
             .clone()
-            .map(|a| ("Pergunta para você", a, true, "Responder"))
+            .map(|a| ("Pergunta para você".to_string(), a, true, "Responder"))
             .or_else(|| {
                 i.stuck
                     .clone()
-                    .map(|s| ("Parei de tentar", s, false, "Tentar de novo"))
+                    .map(|s| ("Parei de tentar".to_string(), s, false, "Tentar de novo"))
+            })
+            .or_else(|| {
+                i.user_open().map(|u| {
+                    let mut w = self.word(key, i);
+                    w[..1].make_ascii_uppercase();
+                    (w, u.detail.clone(), false, "Abrir o MR")
+                })
             });
+        let (name, name_c) = self.name_of(i);
+        let role =
+            Self::kind(&self.kinds, &i.agent).map_or_else(String::new, |k| k.def().role.clone());
+        let actions = Self::kind(&self.kinds, &i.agent).map_or(&[][..], |k| k.actions());
+        let has_report = i.agent == "nitzsche" && !i.memo["report"].is_null();
+        let word = self.word(key, i);
         let mut goal: Vec<(String, String, Hsla, &'static str)> = vec![];
         for it in &i.items {
             if goal.iter().any(|g| g.0 == it.label) {
@@ -700,6 +918,12 @@ impl AgentsView {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
+                                    .child(div().text_size(px(12.)).text_color(name_c).child(
+                                        format!(
+                                            "{name} · {}",
+                                            role.split(" · ").next().unwrap_or_default()
+                                        ),
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(16.))
@@ -725,8 +949,12 @@ impl AgentsView {
                                     .child(
                                         div()
                                             .text_size(px(12.5))
-                                            .text_color(pose_color(&t, p))
-                                            .child(p.word()),
+                                            .text_color(if word == "pausado" {
+                                                t.muted
+                                            } else {
+                                                pose_color(&t, p)
+                                            })
+                                            .child(word.clone()),
                                     )
                                     .child(
                                         div()
@@ -787,22 +1015,34 @@ impl AgentsView {
                             })),
                     )
                     .child(
-                        div().flex().child(
-                            button(
-                                &t,
-                                "ag-hist",
-                                &if self.hist {
-                                    "Esconder histórico".to_string()
-                                } else {
-                                    format!("Ver histórico ({})", i.history.len())
-                                },
-                                false,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.hist = !this.hist;
-                                cx.notify();
-                            })),
-                        ),
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .when(has_report, |d| {
+                                d.child(
+                                    button(&t, "ag-rep", "Ver relatório", false).on_click(
+                                        cx.listener(|this, _, _, cx| this.show_report(cx)),
+                                    ),
+                                )
+                            })
+                            .child(
+                                button(
+                                    &t,
+                                    "ag-hist",
+                                    &if self.hist {
+                                        "Esconder histórico".to_string()
+                                    } else {
+                                        format!("Ver histórico ({})", i.history.len())
+                                    },
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.hist = !this.hist;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     )
                     .when(self.hist, |d| {
                         d.child(
@@ -835,11 +1075,22 @@ impl AgentsView {
                     .border_color(t.line)
                     .flex()
                     .gap(px(8.))
+                    .flex_wrap()
                     .child(
                         button(&t, "ag-term", "Ver no terminal", false)
                             .when(running, |b| b.opacity(0.5))
                             .on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))),
                     )
+                    .child(
+                        button(&t, "ag-web", "Abrir no GitLab ↗", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
+                    )
+                    .children(actions.iter().enumerate().map(|(n, name)| {
+                        let name: &'static str = name;
+                        button(&t, ("ag-x", n), name, false)
+                            .when(running, |b| b.opacity(0.5))
+                            .on_click(cx.listener(move |this, _, _, cx| this.kind_action(name, cx)))
+                    }))
                     .child(
                         button(
                             &t,
@@ -848,10 +1099,6 @@ impl AgentsView {
                             false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
-                    )
-                    .child(
-                        button(&t, "ag-web", "Abrir no GitLab ↗", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
                     ),
             )
     }
@@ -894,8 +1141,21 @@ impl Render for AgentsView {
                         .flex_col()
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(i.info.title.clone()),
+                                .flex()
+                                .gap(px(6.))
+                                .items_baseline()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(i.info.title.clone()),
+                                )
+                                .child({
+                                    let (n, c) = self.name_of(i);
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(c)
+                                        .child(format!("· {n}"))
+                                }),
                         )
                         .child(div().truncate().text_color(t.muted).child(self.line(k, i))),
                 )
@@ -910,14 +1170,17 @@ impl Render for AgentsView {
                         .font_weight(FontWeight::MEDIUM)
                         .child(if i.ask.is_some() {
                             "Responder"
-                        } else {
+                        } else if i.stuck.is_some() {
                             "Tentar de novo"
+                        } else {
+                            "Abrir o MR"
                         }),
                 )
         };
         let tile = |k: &String, i: &Inst, cx: &mut Context<Self>| {
             let on = cur.as_deref() == Some(k.as_str());
             let p = self.pose(k, i);
+            let word = self.word(k, i);
             let key = k.clone();
             div()
                 .id(SharedString::from(format!("ag-t-{k}")))
@@ -948,20 +1211,24 @@ impl Render for AgentsView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(i.info.title.clone()),
                 )
+                .child({
+                    let (n, c) = self.name_of(i);
+                    div().text_size(px(12.)).text_color(c).child(n)
+                })
                 .child(
                     div()
                         .text_size(px(12.5))
-                        .text_color(if i.error.is_some() {
+                        .text_color(if i.error.is_some() || i.paused || word == "pausado" {
                             t.muted
                         } else {
                             pose_color(&t, p)
                         })
                         .child(if i.error.is_some() {
-                            "não acompanhado"
+                            "não acompanhado".to_string()
                         } else if i.paused {
-                            "pausado por você"
+                            "pausado por você".to_string()
                         } else {
-                            p.word()
+                            word
                         }),
                 )
         };
@@ -1013,9 +1280,10 @@ impl Render for AgentsView {
                                 ),
                         )
                     })
+                    .child(self.nitzsche_bar(cx))
                     .when(list.is_empty(), |d| {
                         d.child(div().text_color(t.muted).child(
-                            "Nenhum MR seu aberto agora. Quando você abrir um, o Mergeável começa a cuidar dele na próxima volta (até 60 s).",
+                            "Nenhum MR seu aberto nem para revisar agora. Quando aparecer um, o Mergeável (seus) ou o Nitzsche (dos outros) começa na próxima volta (até 60 s).",
                         ))
                     })
                     .when(!rows.is_empty(), |d| {
