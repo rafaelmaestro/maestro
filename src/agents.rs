@@ -114,7 +114,11 @@ impl AgentDef {
                 allow.extend(rules.iter().cloned());
             }
         }
-        let mut s = json!({ "permissions": { "allow": allow, "deny": self.deny } });
+        let mut s = json!({
+            "permissions": { "allow": allow, "deny": self.deny },
+            "includeCoAuthoredBy": false,
+            "attribution": { "commit": "", "pr": "" },
+        });
         if !self.hooks.is_null() {
             s["hooks"] = self.hooks.clone();
         }
@@ -1127,6 +1131,10 @@ mod tests {
         let allow = s["permissions"]["allow"].as_array().unwrap();
         assert!(allow.contains(&json!("Bash(npm:*)")) && !allow.contains(&json!("Bash(cargo:*)")));
         assert!(s.get("hooks").is_none());
+        assert_eq!(
+            (&s["includeCoAuthoredBy"], &s["attribution"]["commit"]),
+            (&json!(false), &json!(""))
+        );
         let (m, miss) = AgentDef {
             mcp: vec!["dbx".into(), "x".into()],
             ..AgentDef::default()

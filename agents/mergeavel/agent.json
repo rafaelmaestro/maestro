@@ -10,7 +10,12 @@
     "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
     "Bash(git add:*)", "Bash(git commit:*)", "Bash(git rebase:*)", "Bash(git restore:*)",
     "Bash(git rev-parse:*)", "Bash(git merge-base:*)", "Bash(git checkout:*)", "Bash(git stash:*)",
-    "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(grep:*)"
+    "Bash(git ls-files:*)", "Bash(git grep:*)", "Bash(git blame:*)", "Bash(git branch:*)", "Bash(git mv:*)",
+    "Bash(git rm:*)", "Bash(git reset:*)", "Bash(git apply:*)", "Bash(git cherry-pick:*)", "Bash(git rev-list:*)",
+    "Bash(git ls-tree:*)", "Bash(git cat-file:*)",
+    "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(grep:*)",
+    "Bash(sed:*)", "Bash(find:*)", "Bash(sort:*)", "Bash(uniq:*)", "Bash(cut:*)", "Bash(tr:*)", "Bash(diff:*)",
+    "Bash(echo:*)", "Bash(printf:*)", "Bash(pwd)", "Bash(jq:*)", "Bash(cd:*)"
   ],
   "allow_by_file": {
     "package.json": ["Bash(npm:*)", "Bash(npx:*)", "Bash(pnpm:*)", "Bash(yarn:*)", "Bash(node:*)"],
