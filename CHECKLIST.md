@@ -495,7 +495,7 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] Kind `src/nitzsche.rs`: elegíveis, itens por sha, publish pelo gate, Revisar agora e Pular
 - [x] Modo MRs sem a aba IA; migração do `ai-review.json`
 - [x] Verificação: clippy, testes, teste real na sessão `maestro-test`
-- [ ] PR com CI verde
+- [x] PR com CI verde (#99)
 - E2E (`cargo test e2e -- --ignored --test-threads=1`, glab e claude falsos, remoto `file://`): revisão → aprovação pelo gate; commit novo revisa só o delta (`git diff <sha>...HEAD`); gate segura → "Revise você" com o motivo e um aviso só, sem segurar o agente; Pular tira de "Precisa de você" até o próximo commit
 - Teste real na sessão `maestro-test` (app de verdade, tudo isolado por env): `ai-review.json` virou memória e sumiu (o !8 aprovado apareceu "aprovou"); o !7 revisado sozinho na abertura, 👀 posto e tirado, mascote e Fila com o retrato do Nitzsche; modo Agentes como o protótipo (nome do agente em cada card, Revise você com "Abrir o MR", checklist Diff/Contexto/Comentários/Aprovação, Revisar agora e Pular); Pular → "pulado" e Fila 0; "Para revisar" com retrato e veredito, e o clique abre o detalhe; Revisar agora no aprovado → revisão inteira, "revisando" e botões apagados
 - [x] Protótipo: barra "Pausar o Nitzsche" no topo do modo Agentes e "Ver relatório" no detalhe
