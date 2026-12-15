@@ -544,4 +544,4 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] `skip_repos` no ai-review.json (repo exato ou grupo), com teste
 - [x] README
 - [x] canais-knowledge-book-tech no config local
-- [ ] PR com CI verde
+- [x] PR com CI verde (#103)
