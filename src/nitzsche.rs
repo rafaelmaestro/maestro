@@ -31,7 +31,8 @@ struct Ctx {
 pub struct Nitzsche {
     def: AgentDef,
     prompt: String,
-    rows: Mutex<Vec<Row>>,
+    /// `None` até a primeira leitura boa: sem lista, o motor não pode achar que os MRs sumiram
+    rows: Mutex<Option<Vec<Row>>>,
     following: Mutex<(u64, Vec<String>)>,
     ctx: Mutex<HashMap<String, Ctx>>,
 }
@@ -60,7 +61,7 @@ impl Nitzsche {
         Self {
             def,
             prompt,
-            rows: Mutex::new(vec![]),
+            rows: Mutex::new(None),
             following: Mutex::new((0, vec![])),
             ctx: Mutex::new(HashMap::new()),
         }
@@ -69,7 +70,7 @@ impl Nitzsche {
     /// "Para revisar" e o grupo de cada volta do polling; `None` (a leitura falhou) mantém os de antes.
     pub fn set_rows(&self, rows: Option<Vec<Row>>) {
         if let Some(r) = rows {
-            *self.rows.lock().unwrap() = r;
+            *self.rows.lock().unwrap() = Some(r);
         }
     }
 
@@ -325,6 +326,7 @@ impl Kind for Nitzsche {
             .lock()
             .unwrap()
             .iter()
+            .flatten()
             .filter(|r| eligible(r, &cfg))
             .map(|r| Instance {
                 key: r.key(),
@@ -360,10 +362,12 @@ impl Kind for Nitzsche {
             } else if e.decision == "human" {
                 let me = mrs::me().unwrap_or_default();
                 let rv = mrs::read(&format!("{base}/reviewers"), false).unwrap_or_default();
-                now.you = matches!(
-                    mrs::my_review_state(&rv, &me).as_deref(),
-                    Some("reviewed" | "approved" | "requested_changes")
-                );
+                let seen = std::fs::read_to_string(mrs::seen_file()).unwrap_or_default();
+                now.you = mrs::seen(&seen, &r.path, r.iid, &r.sha)
+                    || matches!(
+                        mrs::my_review_state(&rv, &me).as_deref(),
+                        Some("reviewed" | "approved" | "requested_changes")
+                    );
             }
         }
         Ok(items_of(&e, &r, &now))
@@ -474,15 +478,24 @@ impl Kind for Nitzsche {
     }
 
     fn gone(&self, inst: &Instance) {
-        if let Some(x) = self
+        self.finished(inst);
+    }
+
+    fn finished(&self, inst: &Instance) {
+        let eyes = self
             .ctx
             .lock()
             .unwrap()
             .remove(&inst.key)
-            .and_then(|c| c.eyes)
-        {
+            .and_then(|c| c.eyes);
+        if let Some(x) = eyes {
             ai_review::uneyes(&x);
         }
+    }
+
+    // desligada, o Nitzsche fica parado com a memória: religar não revisa tudo de novo
+    fn active(&self) -> bool {
+        self.rows.lock().unwrap().is_some() && Config::load().enabled
     }
 
     fn word(&self, i: &Inst, pose: Pose, running: bool) -> String {
@@ -612,6 +625,14 @@ mod tests {
         assert!(!eligible(&b, &on), "autor fora do escopo");
         b.path = "g/a/x".into();
         assert!(eligible(&b, &on));
+    }
+
+    #[test]
+    fn inactive_until_rows_arrive() {
+        let k = Nitzsche::new();
+        assert!(!k.active(), "lista ainda não lida");
+        k.set_rows(None);
+        assert!(!k.active(), "leitura falhou: continua sem lista");
     }
 
     #[test]

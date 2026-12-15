@@ -261,7 +261,8 @@ impl AgentsView {
                         taken.retain(|_, p| panes.contains(p.as_str()));
                     }
                     let memos = agents::memos(&state.lock().unwrap());
-                    let fetched: Vec<_> = kinds
+                    let active: Vec<_> = kinds.iter().filter(|k| k.active()).cloned().collect();
+                    let fetched: Vec<_> = active
                         .iter()
                         .map(|k| agents::collect(k.as_ref(), &memos))
                         .collect();
@@ -270,17 +271,14 @@ impl AgentsView {
                     let mut gone = vec![];
                     let keys = {
                         let mut st = state.lock().unwrap();
-                        for (k, f) in kinds.iter().zip(fetched) {
+                        for (k, f) in active.iter().zip(fetched) {
                             let (e, g) = agents::apply(k.as_ref(), &mut st, f, &run);
                             events.extend(e);
                             gone.extend(g.into_iter().map(|i| (k.clone(), i)));
                         }
-                        let keys = agents::due(
-                            &mut st,
-                            &run,
-                            &taken.keys().cloned().collect(),
-                            &Limits::from_env(),
-                        );
+                        let mut hold: HashSet<String> = taken.keys().cloned().collect();
+                        hold.extend(Self::held(&kinds, &st));
+                        let keys = agents::due(&mut st, &run, &hold, &Limits::from_env());
                         st.save();
                         keys
                     };
@@ -301,14 +299,29 @@ impl AgentsView {
         .detach();
     }
 
+    /// As instâncias de tipos parados nesta volta (`Kind::active`): não rodam.
+    fn held(kinds: &[Arc<dyn Kind>], st: &State) -> Vec<String> {
+        let off: Vec<&str> = kinds
+            .iter()
+            .filter(|k| !k.active())
+            .map(|k| k.def().name.as_str())
+            .collect();
+        st.insts
+            .iter()
+            .filter(|(_, i)| off.contains(&i.agent.as_str()))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Roda o que está devido sem reler o GitLab (depois de uma resposta ou de "Tentar de novo").
     fn kick(&mut self, cx: &mut Context<Self>) {
         let keys = {
             let run = self.running.lock().unwrap().clone();
-            let taken: HashSet<String> = self.taken.keys().cloned().collect();
+            let mut taken: HashSet<String> = self.taken.keys().cloned().collect();
             let Ok(mut st) = self.state.try_lock() else {
                 return;
             };
+            taken.extend(Self::held(&self.kinds, &st));
             let k = agents::due(&mut st, &run, &taken, &Limits::from_env());
             st.save();
             k
@@ -355,7 +368,13 @@ impl AgentsView {
                     .background_executor()
                     .spawn(async move {
                         let info = state.lock().unwrap().insts.get(&k2).map(|i| i.info.clone());
+                        let done = |k: &dyn Kind| {
+                            if let Some(i) = &info {
+                                k.finished(i);
+                            }
+                        };
                         let job = info
+                            .clone()
                             .ok_or_else(|| "instância sumiu".to_string())
                             .and_then(|i| kind.workspace(&i))
                             .and_then(|dir| {
@@ -371,6 +390,8 @@ impl AgentsView {
                                     i.last_sent.clear();
                                 }
                                 st.save();
+                                drop(st);
+                                done(kind.as_ref());
                                 return (vec![], None);
                             }
                         };
@@ -403,6 +424,7 @@ impl AgentsView {
                                 lines,
                             ));
                         }
+                        done(kind.as_ref());
                         let st = state.lock().unwrap();
                         let toast = st.insts.get(&k2).map(|i| {
                             format!(

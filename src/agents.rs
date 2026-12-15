@@ -321,6 +321,12 @@ pub trait Kind: Send + Sync {
     fn ready_notifies(&self) -> bool {
         true
     }
+    /// Sem isto, o tipo fica parado na volta: nem lê, nem roda, nem perde instâncias (lista ainda não lida, desligado).
+    fn active(&self) -> bool {
+        true
+    }
+    /// Depois de toda execução, deu certo ou não (limpar o que o `workspace` deixou no MR).
+    fn finished(&self, _inst: &Instance) {}
     /// Botões extras do detalhe.
     fn actions(&self) -> &'static [&'static str] {
         &[]
@@ -739,18 +745,41 @@ pub fn start_with(kind: &dyn Kind, st: &mut State, key: &str, dir: PathBuf) -> R
     })
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outcome {
     pub session: Option<String>,
     pub cost: f64,
     pub text: String,
     pub budget: bool,
     pub failed: Option<String>,
+    /// ferramentas negadas por permissão ou hook (o SQL de escrita do revisor)
+    pub denied: Vec<String>,
+}
+
+/// Um `tool_result` com erro de permissão ou de hook: a negação vira linha do histórico.
+fn denial(v: &Value) -> Vec<String> {
+    v["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["type"] == "tool_result" && c["is_error"] == true)
+        .filter_map(|c| match &c["content"] {
+            Value::String(t) => Some(t.clone()),
+            Value::Array(a) => a.iter().find_map(|x| x["text"].as_str().map(String::from)),
+            _ => None,
+        })
+        .filter(|t| {
+            let l = t.to_lowercase();
+            l.contains("hook") || l.contains("denied") || l.contains("permission")
+        })
+        .map(|t| t.chars().take(160).collect())
+        .collect()
 }
 
 /// Lê o stream-json; `on_step` recebe cada ferramenta usada (a linha "agora" da UI).
 fn read_stream(out: impl Read, on_step: &dyn Fn(String)) -> Option<Outcome> {
     let mut res = None;
+    let mut denied = vec![];
     for line in BufReader::new(out).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -761,6 +790,7 @@ fn read_stream(out: impl Read, on_step: &dyn Fn(String)) -> Option<Outcome> {
                     on_step(t);
                 }
             }
+            Some("user") => denied.extend(denial(&v)),
             Some("result") => {
                 let budget = v["subtype"].as_str().is_some_and(|s| s.contains("budget"));
                 let failed = (v["is_error"] == true || v["subtype"] != "success").then(|| {
@@ -779,6 +809,7 @@ fn read_stream(out: impl Read, on_step: &dyn Fn(String)) -> Option<Outcome> {
                     text,
                     budget,
                     failed,
+                    denied: std::mem::take(&mut denied),
                 });
             }
             _ => {}
@@ -879,13 +910,16 @@ pub fn settle(
         return (events, None);
     };
     let o = match res {
+        // `last_sent` fica: o que seguir aberto conta como falha e trava depois de `max_failures`
         Err(err) => {
             e.log(format!("a execução falhou: {err}"));
-            e.last_sent.clear();
             return (events, None);
         }
         Ok(o) => o,
     };
+    for d in &o.denied {
+        e.log(format!("negado: {d}"));
+    }
     if o.session.is_some() {
         e.session = o.session.clone();
     }
@@ -902,7 +936,6 @@ pub fn settle(
         events.push(Event::NeedsUser(key.into()));
     } else if let Some(f) = o.failed {
         e.log(format!("a execução falhou: {f} · {cost}"));
-        e.last_sent.clear();
     } else {
         let out = match kind.def().output {
             OutputKind::Block => Output::parse(&o.text),
@@ -1221,8 +1254,7 @@ mod tests {
             session: Some("s1".into()),
             cost: 0.5,
             text: text.into(),
-            budget: false,
-            failed: None,
+            ..Outcome::default()
         })
     }
 
@@ -1356,6 +1388,44 @@ mod tests {
     }
 
     #[test]
+    fn failed_runs_count_and_stick() {
+        let k = fake();
+        let lim = Limits {
+            parallel: 3,
+            daily_usd: 20.,
+        };
+        let none = HashSet::new();
+        let mut st = State::default();
+        *k.items.lock().unwrap() = vec![item("review:s1", Owner::Agent, Status::Bad)];
+        refresh(&k, &mut st, &none);
+        for _ in 0..3 {
+            let key = due(&mut st, &none, &none, &lim).remove(0);
+            start(&k, &mut st, &key).unwrap();
+            let failed = Ok(Outcome {
+                failed: Some("caiu".into()),
+                ..Outcome::default()
+            });
+            finish(&k, &mut st, &key, Path::new("/tmp"), failed);
+            refresh(&k, &mut st, &none);
+        }
+        assert!(st.insts["f:g/p!1"].stuck.is_some());
+        assert!(
+            due(&mut st, &none, &none, &lim).is_empty(),
+            "travou: não roda de novo"
+        );
+    }
+
+    #[test]
+    fn denied_tool_goes_to_history() {
+        let line = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","is_error":true,"content":"PreToolUse:mcp__dbx__dbx_execute_query hook error: `update` não é de leitura"},
+            {"type":"tool_result","is_error":true,"content":"exit code 1"}]}});
+        let d = denial(&line);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].contains("não é de leitura"));
+    }
+
+    #[test]
     fn limits_pause_taken_budget() {
         let k = fake();
         let none = HashSet::new();
@@ -1409,11 +1479,10 @@ mod tests {
             &key,
             Path::new("/tmp"),
             Ok(Outcome {
-                session: None,
                 cost: 2.0,
-                text: String::new(),
                 budget: true,
                 failed: Some("budget".into()),
+                ..Outcome::default()
             }),
         );
         assert_eq!(ev, vec![Event::NeedsUser(key.clone())]);
