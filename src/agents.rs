@@ -240,6 +240,8 @@ pub struct Reply {
 #[serde(default)]
 pub struct Output {
     pub replies: Vec<Reply>,
+    /// threads para resolver depois de responder
+    pub resolve: Vec<String>,
     pub retry: Vec<String>,
     pub ask: Option<String>,
     #[serde(skip)]
@@ -363,6 +365,8 @@ pub struct Inst {
     pub ready_notified: bool,
     pub error: Option<String>,
     pub dir: Option<PathBuf>,
+    /// teto por execução aumentado pelo usuário (no lugar do `budget_usd` do tipo)
+    pub budget: Option<f64>,
 }
 
 impl Inst {
@@ -393,6 +397,8 @@ impl Inst {
 pub struct State {
     pub day: String,
     pub spent: f64,
+    /// teto do dia aumentado pelo usuário (no lugar do `MAESTRO_AGENTS_DAILY`)
+    pub daily_cap: Option<f64>,
     pub insts: BTreeMap<String, Inst>,
 }
 
@@ -619,7 +625,7 @@ pub fn due(
         st.day = day;
         st.spent = 0.;
     }
-    if st.spent >= lim.daily_usd {
+    if st.spent >= st.daily_cap.unwrap_or(lim.daily_usd) {
         return vec![];
     }
     let free = lim.parallel.saturating_sub(running.len());
@@ -659,7 +665,10 @@ pub fn start(kind: &dyn Kind, st: &mut State, key: &str) -> Result<Job, String> 
 /// Com a pasta já pronta (`Kind::workspace`, fora do lock): prompt, arquivos gerados e o comando.
 pub fn start_with(kind: &dyn Kind, st: &mut State, key: &str, dir: PathBuf) -> Result<Job, String> {
     let i = st.insts.get(key).ok_or("instância sumiu")?.clone();
-    let def = kind.def();
+    let mut def = kind.def().clone();
+    if let Some(b) = i.budget {
+        def.budget_usd = b;
+    }
     let cfg = root().join(".cfg").join(key.replace([':', '/', '!'], "_"));
     std::fs::create_dir_all(&cfg).map_err(|e| e.to_string())?;
     let glab = cfg.join("glab");
@@ -843,7 +852,7 @@ pub fn settle(
     if o.budget {
         e.stuck = Some(format!(
             "a execução parou no teto de {}",
-            format!("US$ {:.2}", kind.def().budget_usd).replace('.', ",")
+            format!("US$ {:.2}", e.budget.unwrap_or(kind.def().budget_usd)).replace('.', ",")
         ));
         e.log(format!("parou no teto de custo · {cost}"));
         e.last_sent.clear();
@@ -1330,6 +1339,21 @@ mod tests {
         st.insts.get_mut(&key).unwrap().paused = false;
         st.spent = 25.;
         assert!(due(&mut st, &none, &none, &lim).is_empty(), "teto diário");
+        st.daily_cap = Some(40.);
+        assert_eq!(
+            due(&mut st, &none, &none, &lim),
+            vec![key.clone()],
+            "teto do dia aumentado"
+        );
+        st.daily_cap = None;
+        st.insts.get_mut(&key).unwrap().budget = Some(4.);
+        let job = start(&k, &mut st, &key).unwrap();
+        assert!(
+            job.args
+                .windows(2)
+                .any(|w| w[0] == "--max-budget-usd" && w[1] == "4.00"),
+            "teto da instância"
+        );
         st.spent = 0.;
         start(&k, &mut st, &key).unwrap();
         let ev = finish(

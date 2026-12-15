@@ -21,6 +21,8 @@ use crate::{
 
 pub enum Event {
     Toast(String),
+    /// o pane do agente abriu no terminal: o shell volta para Features para ele aparecer
+    ShowTerminal,
     /// o estado mudou: a Fila e o contador da barra releem
     Changed,
     /// (chave da instância, pergunta ou pronto, título do aviso, texto)
@@ -37,6 +39,10 @@ pub fn image_of(bytes: &'static [u8]) -> Arc<Image> {
         .entry(bytes.as_ptr() as usize)
         .or_insert_with(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec())))
         .clone()
+}
+
+pub fn money(v: f64) -> String {
+    format!("US$ {v:.2}").replace('.', ",")
 }
 
 pub fn pose_color(t: &Theme, p: Pose) -> Hsla {
@@ -502,13 +508,20 @@ impl AgentsView {
             return cx.emit(Event::Toast("O agente ainda não rodou neste MR".into()));
         };
         let label = i.info.reference.clone();
+        let target = h.panes().ok().and_then(|v| {
+            v["panes"]
+                .as_array()?
+                .iter()
+                .find(|p| p["focused"] == true)
+                .and_then(|p| p["pane_id"].as_str().map(String::from))
+        });
         let r = h.call(
-            "workspace.create",
-            json!({ "cwd": dir, "label": label, "focus": true }),
+            "pane.split",
+            json!({ "direction": "right", "cwd": dir, "target_pane_id": target, "focus": true }),
         );
         let pane = r
             .ok()
-            .and_then(|v| v["root_pane"]["pane_id"].as_str().map(String::from));
+            .and_then(|v| v["pane"]["pane_id"].as_str().map(String::from));
         let Some(p) = pane else {
             return cx.emit(Event::Toast("O herdr não abriu o terminal".into()));
         };
@@ -517,8 +530,57 @@ impl AgentsView {
             json!({ "pane_id": p, "text": format!("claude --resume {session}\r") }),
         );
         self.taken.insert(key, p);
-        cx.emit(Event::Toast(format!("Sessão do agente de {label} aberta: enquanto o terminal estiver aberto, ele não roda sozinho")));
+        cx.emit(Event::ShowTerminal);
+        cx.emit(Event::Toast(format!(
+            "Sessão do agente de {label} num pane ao lado: feche o pane para ele voltar a rodar"
+        )));
         cx.notify();
+    }
+
+    fn open_web(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .current()
+            .and_then(|k| self.snap.insts.get(&k))
+            .and_then(|i| i.info.data["web_url"].as_str().map(String::from));
+        match url {
+            Some(u) => crate::spawn_reaped(std::process::Command::new("xdg-open").arg(u)),
+            None => cx.emit(Event::Toast("Este agente não tem link".into())),
+        }
+    }
+
+    fn base_budget(&self, i: &Inst) -> f64 {
+        Self::kind(&self.kinds, &i.agent).map_or(2., |k| k.def().budget_usd)
+    }
+
+    /// Dobra o teto por execução desta instância (US$ 2 → 4 → 8).
+    fn raise_budget(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.current() else { return };
+        let Some(base) = self.snap.insts.get(&key).map(|i| self.base_budget(i)) else {
+            return;
+        };
+        self.edit(
+            &key,
+            |i| {
+                let b = i.budget.unwrap_or(base) * 2.;
+                i.budget = Some(b);
+                i.log(format!("teto por execução aumentado para {}", money(b)));
+            },
+            cx,
+        );
+    }
+
+    fn raise_daily(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut st) = self.state.lock() {
+            let b = st.daily_cap.unwrap_or(Limits::from_env().daily_usd) * 2.;
+            st.daily_cap = Some(b);
+            st.save();
+        }
+        self.kick(cx);
+    }
+
+    fn daily_hit(&self) -> Option<f64> {
+        let cap = self.snap.daily_cap.unwrap_or(Limits::from_env().daily_usd);
+        (self.snap.day == agents::today() && self.snap.spent >= cap).then_some(cap)
     }
 
     fn current(&self) -> Option<String> {
@@ -577,6 +639,7 @@ impl AgentsView {
 
     fn detail(&self, key: &str, i: &Inst, cx: &mut Context<Self>) -> Div {
         let t = self.theme.clone();
+        let budget = i.budget.unwrap_or_else(|| self.base_budget(i));
         let p = self.pose(key, i);
         let running = self.running.lock().unwrap().contains(key);
         let ask = i
@@ -645,11 +708,17 @@ impl AgentsView {
                                     )
                                     .child(
                                         div()
+                                            .id("ag-ref")
                                             .font_family(t.mono.clone())
                                             .text_size(px(12.))
-                                            .text_color(t.muted)
+                                            .text_color(t.accent)
+                                            .cursor_pointer()
+                                            .hover(|d| d.text_color(t.fg))
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.open_web(cx)),
+                                            )
                                             .child(format!(
-                                                "{} · {}",
+                                                "{} ↗ · {}",
                                                 i.info.reference, i.info.branch
                                             )),
                                     )
@@ -764,6 +833,20 @@ impl AgentsView {
                             false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                    )
+                    .child(
+                        button(&t, "ag-web", "Abrir no GitLab ↗", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button(
+                            &t,
+                            "ag-budget",
+                            &format!("Teto {} · aumentar", money(budget)),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.raise_budget(cx))),
                     ),
             )
     }
@@ -905,6 +988,26 @@ impl Render for AgentsView {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .when_some(self.daily_hit(), |d, cap| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .p(px(12.))
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(t.orange)
+                                .child(div().flex_1().child(format!(
+                                    "Os agentes atingiram o teto do dia ({}): nada roda até amanhã.",
+                                    money(cap)
+                                )))
+                                .child(
+                                    button(&t, "ag-daily", &format!("Aumentar para {}", money(cap * 2.)), true)
+                                        .on_click(cx.listener(|this, _, _, cx| this.raise_daily(cx))),
+                                ),
+                        )
+                    })
                     .when(list.is_empty(), |d| {
                         d.child(div().text_color(t.muted).child(
                             "Nenhum MR seu aberto agora. Quando você abrir um, o Mergeável começa a cuidar dele na próxima volta (até 60 s).",

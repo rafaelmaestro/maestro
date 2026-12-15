@@ -333,6 +333,10 @@ impl Shell {
             |this: &mut Self, _, e: &agents_view::Event, cx| match e {
                 agents_view::Event::Toast(t) => this.toast(t.clone(), cx),
                 agents_view::Event::Changed => this.sync_agent_attention(cx),
+                agents_view::Event::ShowTerminal => {
+                    this.leave_modes();
+                    cx.notify();
+                }
                 agents_view::Event::Notify(key, ask, title, text) => {
                     if !*ask {
                         this.toast(format!("{title}: pronto para o merge"), cx);
