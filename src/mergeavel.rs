@@ -548,6 +548,8 @@ fn notes_for_agent(dir: &Path, path: &str, m: &Mr) {
         let t = trace(path, id).replace('\u{1b}', "");
         let _ = std::fs::write(d.join(format!("job-{name}.log")), t);
     }
+    let desc = m.detail["description"].as_str().unwrap_or_default();
+    let _ = std::fs::write(d.join("description.md"), desc);
     let threads: Vec<String> = open_threads(&m.discussions)
         .iter()
         .map(|t| {
@@ -654,6 +656,12 @@ impl Kind for Mergeavel {
         {
             memo["reviewed_sha"] =
                 json!(git(dir, &["rev-parse", &format!("origin/{source}")]).unwrap_or_default());
+        }
+        if let Some(d) = out.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            match mrs::write("PUT", &base(&path, iid), &json!({ "description": d })) {
+                Ok(_) => lines.push("atualizei a descrição do MR".into()),
+                Err(e) => lines.push(format!("não consegui atualizar a descrição: {e}")),
+            }
         }
         if out.replies.is_empty() && out.retry.is_empty() {
             return lines;
@@ -1173,7 +1181,7 @@ echo "$*" >> "$FAKE_DIR/args.log"
 mode=$(cat "$FAKE_DIR/mode")
 if [ "$mode" = fix ]; then
   echo fix >> frete.txt && git add -A >/dev/null && git commit -qm "fix: arredonda centavos" >/dev/null
-  printf '%s\n' '{"type":"result","subtype":"success","session_id":"s1","total_cost_usd":0.3,"result":"pronto\n```maestro\n{\"replies\":[{\"thread\":\"t1\",\"body\":\"corrigido, agora vem do env\"}]}\n```"}'
+  printf '%s\n' '{"type":"result","subtype":"success","session_id":"s1","total_cost_usd":0.3,"result":"pronto\n```maestro\n{\"replies\":[{\"thread\":\"t1\",\"body\":\"corrigido, agora vem do env\"}],\"description\":\"frete vem do env\"}\n```"}'
 elif [ "$mode" = ask ]; then
   printf '%s\n' '{"type":"result","subtype":"success","session_id":"s1","total_cost_usd":0.1,"result":"```maestro\n{\"ask\":\"3 ou 5 cupons?\"}\n```"}'
 else
@@ -1297,6 +1305,7 @@ fi
         assert!(
             dir.join(".maestro/job-test:unit.log").exists()
                 && dir.join(".maestro/threads.md").exists()
+                && dir.join(".maestro/description.md").exists()
         );
         assert!(
             std::fs::read_to_string(fake.join("prompt.txt"))
@@ -1310,6 +1319,11 @@ fi
                 && writes.contains("/discussions/t1/notes")
                 && writes.contains("vem do env"),
             "{writes}"
+        );
+        let put = writes.find("frete vem do env");
+        assert!(
+            put.is_some_and(|p| p < writes.find("/discussions/t1/notes").unwrap()),
+            "descrição antes da resposta: {writes}"
         );
         let hist: Vec<&str> = st.insts[&key]
             .history
@@ -1359,12 +1373,13 @@ fi
         );
         run(&mut st, "review");
         assert!(
-            std::fs::read_to_string(fake.join("args.log"))
+            !std::fs::read_to_string(fake.join("args.log"))
                 .unwrap()
                 .lines()
                 .last()
                 .unwrap()
-                .contains("--resume s1")
+                .contains("--resume"),
+            "execução nova não retoma a sessão"
         );
         assert_eq!(
             agents::refresh(&kind, &mut st, &none),
