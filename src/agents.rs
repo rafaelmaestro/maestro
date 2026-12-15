@@ -244,6 +244,8 @@ pub struct Output {
     pub resolve: Vec<String>,
     pub retry: Vec<String>,
     pub ask: Option<String>,
+    /// descrição nova do MR, inteira
+    pub description: Option<String>,
     #[serde(skip)]
     pub raw: Value,
 }
