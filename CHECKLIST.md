@@ -506,6 +506,17 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - Teste real (2ª rodada, `maestro-test`): revisando ao vivo em Para revisar; pediu mudanças → comentário publicado e aviso; Ver relatório abriu a gaveta; Pausar → `enabled: false`, cards "pausado"; reiniciar pausado manteve a memória; Revisar agora rodou pausado; Retomar não revisou de novo
 - Desvios: revisão que falha tenta de novo na volta seguinte e trava depois de 3 (antes esperava 1 h; vale também para o Mergeável, que antes tentava sem limite); até 3 revisões em paralelo, com o preparo da worktree em fila; o `daily_budget` da config deixou de valer (conta o teto do dia dos agentes); o `backfill` e o recheck de "confiança baixa" (estado antigo) saíram; entrada migrada de MR que não está na inbox na primeira volta se perde. O 👀 sai depois de toda execução; SQL negado pelo hook entra no histórico como "negado: …"
 
+## Agentes: tela limpa
+
+- [x] Protótipo: resumo no topo, "Seus MRs" e "MRs dos outros" separados, Nitzsche em lista compacta e revisões terminadas recolhidas (aprovado)
+- [x] Resumo "Nada precisa de você" / "N precisam de você" com a contagem por agente
+- [x] Seções por agente; Pausar o Nitzsche no cabeçalho de "MRs dos outros"
+- [x] Lista compacta do Nitzsche (título sem "Draft:", etiqueta draft, repo !iid · autor, estado)
+- [x] Pulados, aprovados e "você revisou" recolhidos em "Sem nada a fazer", com mostrar/esconder
+- [x] Verificação: clippy, testes, teste no app (`maestro-test`, inbox de exemplo com 12 MRs: 7 pulados, aprovado, comentou, Revise você, revisando, esperando CI)
+- [ ] PR com CI verde
+- Além do protótipo: estado "em draft", "CI vermelho" e "espera o CI" quando a revisão ainda não rodou (antes dizia "espera o autor"); sem a contagem do agente que tem zero MRs; o detalhe sem seleção cai no primeiro item visível
+
 ## Backlog (não entra sem decisão)
 
 - Conflitos entre features (ripwire branch conflicts)
