@@ -791,4 +791,247 @@ mod tests {
             .unwrap();
         assert!(hook.ends_with(" sql-guard") && !hook.contains("$MAESTRO"));
     }
+
+    const FAKE_GLAB: &str = r#"import json, os, re, sys
+d = os.environ["FAKE_DIR"]
+st = json.load(open(os.path.join(d, "state.json")))
+a = sys.argv[1:]
+if a and a[0] == "api":
+    a = a[1:]
+method = "GET"
+if "-X" in a:
+    method = a[a.index("-X") + 1]
+ep = [x for x in a if not x.startswith("-") and x not in ("GET", "POST", "PUT", "DELETE", "Content-Type: application/json")]
+ep = ep[-1] if ep else ""
+if method != "GET":
+    body = sys.stdin.read()
+    open(os.path.join(d, "writes.log"), "a").write(method + " " + ep + " " + body + "\n")
+    print(json.dumps({"id": 1}))
+    sys.exit(0)
+if ep == "user":
+    print(json.dumps({"username": "eu", "id": 1}))
+elif ep.startswith("users/1/following"):
+    print(json.dumps([{"username": "ana"}]))
+elif "/diffs" in ep:
+    print(json.dumps(st.get("diffs", [])))
+elif ep.endswith("/approvals"):
+    print(json.dumps(st.get("approvals", {"user_has_approved": False})))
+elif re.search(r"/merge_requests/\d+$", ep):
+    print(json.dumps(st["detail"]))
+else:
+    print("[]")
+"#;
+
+    const FAKE_CLAUDE: &str = r#"#!/bin/sh
+cat > "$FAKE_DIR/prompt.txt"
+echo "$*" >> "$FAKE_DIR/args.log"
+if [ "$(cat "$FAKE_DIR/mode")" = approve ]; then
+  out='{"verdict":"approve","confidence":0.9,"summary":"frete ok","checks":[{"dimension":"correct","status":"pass","note":""}],"claims":[],"findings":[]}'
+else
+  out='{"verdict":"needs_human","confidence":0.5,"summary":"regra de frete por região precisa de você","checks":[{"dimension":"correct","status":"unknown","note":""}],"claims":[],"findings":[]}'
+fi
+printf '{"type":"result","subtype":"success","session_id":"s1","total_cost_usd":0.4,"result":"","structured_output":%s}\n' "$out"
+"#;
+
+    fn sh(dir: &Path, cmd: &str) {
+        assert!(
+            Command::new("sh")
+                .args(["-c", cmd])
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success(),
+            "{cmd}"
+        );
+    }
+
+    fn write_exec(p: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, body).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, p).unwrap();
+    }
+
+    /// Ponta a ponta com glab e claude falsos e remoto local: `cargo test e2e -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore]
+    fn e2e_nitzsche_review_gate_human_skip() {
+        use crate::agents::{self, Event as Ev, Limits, State};
+        use std::collections::HashSet;
+        let root = std::env::temp_dir().join(format!("nz-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (fake, repos, bin) = (root.join("fake"), root.join("repos"), root.join("bin"));
+        for d in [&fake, &repos, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // SAFETY: teste ignorado, roda sozinho com --test-threads=1
+        unsafe {
+            for (k, v) in [
+                ("GIT_AUTHOR_NAME", "t"),
+                ("GIT_AUTHOR_EMAIL", "t@t"),
+                ("GIT_COMMITTER_NAME", "t"),
+                ("GIT_COMMITTER_EMAIL", "t@t"),
+            ] {
+                std::env::set_var(k, v);
+            }
+            std::env::set_var("HOME", &root);
+            std::env::set_var(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            );
+            std::env::set_var("FAKE_DIR", &fake);
+            std::env::set_var("MAESTRO_REPOS", &repos);
+            std::env::set_var("MAESTRO_AGENTS", root.join("agents.json"));
+            std::env::set_var("MAESTRO_AGENTS_DIR", root.join("agents"));
+            std::env::set_var("MAESTRO_AI_CONFIG", root.join("ai-config.json"));
+            std::env::set_var("MAESTRO_AI_REVIEW", root.join("ai-review.json"));
+        }
+        std::fs::write(root.join("ai-config.json"), r#"{"enabled":true}"#).unwrap();
+        sh(&root, "git init -q --bare -b main remote.git");
+        let url = format!("file://{}", root.join("remote.git").display());
+        let path = crate::audit::project_path(&url).unwrap();
+        sh(
+            &repos,
+            &format!(
+                "git init -q -b main remote && cd remote && git remote add origin {url} && echo a > frete.txt && git add -A && git commit -qm init && git push -q origin main && echo b >> frete.txt && git commit -qam frete && git push -q origin HEAD:refs/merge-requests/7/head"
+            ),
+        );
+        let head = || {
+            let o = Command::new("git")
+                .args([
+                    "-C",
+                    &root.join("remote.git").display().to_string(),
+                    "rev-parse",
+                    "refs/merge-requests/7/head",
+                ])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        std::fs::write(fake.join("glab.py"), FAKE_GLAB).unwrap();
+        write_exec(
+            &bin.join("glab"),
+            &format!(
+                "#!/bin/sh\nexec python3 -I {} \"$@\"\n",
+                fake.join("glab.py").display()
+            ),
+        );
+        write_exec(&bin.join("claude"), FAKE_CLAUDE);
+        let set = |sha: &str| {
+            std::fs::write(
+                fake.join("state.json"),
+                json!({ "detail": { "draft": false, "description": "frete por região", "blocking_discussions_resolved": true,
+                    "head_pipeline": { "status": "success" }, "diff_refs": { "head_sha": sha } } })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let rows = |sha: &str| {
+            mrs::rows(
+                &json!([{ "references": { "full": format!("{path}!7") }, "iid": 7, "title": "Frete por região",
+                "author": { "username": "ana" }, "sha": sha, "source_branch": "feat", "target_branch": "main",
+                "description": "frete por região", "web_url": format!("https://gitlab.com/{path}/-/merge_requests/7") }]),
+            )
+        };
+        let writes = || std::fs::read_to_string(fake.join("writes.log")).unwrap_or_default();
+
+        let kind = Nitzsche::new();
+        let (none, lim) = (
+            HashSet::new(),
+            Limits {
+                parallel: 3,
+                daily_usd: 20.,
+            },
+        );
+        let mut st = State::default();
+        let key = format!("nitzsche:{path}!7");
+        let run = |st: &mut State, mode: &str| {
+            std::fs::write(fake.join("mode"), mode).unwrap();
+            let keys = agents::due(st, &none, &none, &lim);
+            assert_eq!(
+                keys,
+                vec![key.clone()],
+                "{:?}",
+                st.insts.get(&key).map(|i| &i.items)
+            );
+            let job = agents::start(&kind, st, &keys[0]).unwrap();
+            let res = agents::execute(&job, "claude", &|_| {});
+            agents::finish(&kind, st, &keys[0], &job.dir, res)
+        };
+
+        // revisão e aprovação pelo gate
+        let s1 = head();
+        set(&s1);
+        kind.set_rows(Some(rows(&s1)));
+        agents::refresh(&kind, &mut st, &none);
+        run(&mut st, "approve");
+        let args = std::fs::read_to_string(fake.join("args.log")).unwrap();
+        assert!(
+            args.contains("--json-schema") && args.contains("--setting-sources user"),
+            "{args}"
+        );
+        assert!(
+            std::fs::read_to_string(fake.join("prompt.txt"))
+                .unwrap()
+                .contains("git diff origin/main...HEAD")
+        );
+        assert!(
+            writes().contains("/approve") && writes().contains("award_emoji"),
+            "{}",
+            writes()
+        );
+        assert!(
+            agents::refresh(&kind, &mut st, &none).is_empty(),
+            "aprovou: sem aviso"
+        );
+        let i = &st.insts[&key];
+        assert_eq!(word(i, agents::Pose::of(i, false), false), "aprovou");
+
+        // commit novo: revisa só o delta; o gate segura → Revise você
+        sh(
+            &repos.join("remote"),
+            "echo c >> frete.txt && git commit -qam regiao && git push -q origin HEAD:refs/merge-requests/7/head",
+        );
+        let s2 = head();
+        set(&s2);
+        kind.set_rows(Some(rows(&s2)));
+        agents::refresh(&kind, &mut st, &none);
+        run(&mut st, "human");
+        assert!(
+            std::fs::read_to_string(fake.join("prompt.txt"))
+                .unwrap()
+                .contains(&format!("git diff {s1}...HEAD"))
+        );
+        let ev = agents::refresh(&kind, &mut st, &none);
+        assert_eq!(ev, vec![Ev::NeedsUser(key.clone())]);
+        let i = &st.insts[&key];
+        assert!(i.user_open().unwrap().detail.contains("precisa de você"));
+        assert_eq!(word(i, agents::Pose::of(i, false), false), "revise você");
+        assert!(
+            agents::due(&mut st, &none, &none, &lim).is_empty(),
+            "esperando você, sem rodar"
+        );
+
+        // Pular: sai de "Precisa de você" e não roda até o próximo commit
+        kind.act("Pular", st.insts.get_mut(&key).unwrap()).unwrap();
+        agents::refresh(&kind, &mut st, &none);
+        assert!(
+            !st.insts[&key].needs_user() && agents::due(&mut st, &none, &none, &lim).is_empty()
+        );
+        sh(
+            &repos.join("remote"),
+            "echo d >> frete.txt && git commit -qam d && git push -q origin HEAD:refs/merge-requests/7/head",
+        );
+        let s3 = head();
+        set(&s3);
+        kind.set_rows(Some(rows(&s3)));
+        agents::refresh(&kind, &mut st, &none);
+        assert_eq!(
+            agents::due(&mut st, &none, &none, &lim),
+            vec![key.clone()],
+            "commit novo reabre"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

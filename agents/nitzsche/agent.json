@@ -1,7 +1,7 @@
 {
   "name": "nitzsche",
   "title": "Nitzsche",
-  "role": "Revisor dos MRs dos outros · só leitura",
+  "role": "revisor · MRs dos outros, só leitura",
   "color": "#ff79c6",
   "isolation": "user",
   "tools": ["Read", "Grep", "Glob", "Bash", "Skill", "Agent"],
