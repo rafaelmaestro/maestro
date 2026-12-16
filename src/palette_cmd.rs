@@ -82,6 +82,13 @@ pub enum Cmd {
     RemoteOn,
     RemoteShow,
     RemoteOff,
+    ToggleMark(Option<usize>),
+    FocusWorkspace(String),
+    OpenDir(std::path::PathBuf),
+    CopyPath(std::path::PathBuf),
+    RemoveAt(std::path::PathBuf),
+    ReopenMenu,
+    Reopen(std::path::PathBuf, String, String),
 }
 
 #[derive(Clone)]
@@ -92,6 +99,8 @@ pub struct Item {
     pub cmd: Option<Cmd>,
     /// o `.pr` da fila de atenção: (rótulo, cor da prioridade)
     pub tag: Option<(String, Hsla)>,
+    pub session: Option<(std::sync::Arc<crate::session_index::Said>, bool)>,
+    pub hit: Option<String>,
 }
 
 /// O `CMDS` do protótipo, na mesma ordem. Sem o "Simular: …", que só existe no protótipo.
@@ -101,6 +110,8 @@ pub fn commands() -> Vec<Item> {
         title: t.into(),
         key: k.into(),
         cmd,
+        session: None,
+        hit: None,
         tag: None,
     };
     vec![
@@ -169,6 +180,13 @@ pub fn commands() -> Vec<Item> {
             Some(RepoMenu),
         ),
         c("Trabalho: Fechar aba", "Alt+W", Some(CloseWork(None))),
+        // não estão no protótipo aprovado: extensão no artifact do menu de botão direito
+        c(
+            "Aba: Marcar/desmarcar em andamento",
+            "",
+            Some(ToggleMark(None)),
+        ),
+        c("Claude: Reabrir sessão…", "", Some(ReopenMenu)),
         c("Trabalho: Próxima aba", "Alt+]", Some(NextWork(1))),
         c("Trabalho: Aba anterior", "Alt+[", Some(NextWork(-1))),
         c("Claude: Interromper", "Esc / Ctrl+C", Some(Interrupt)),
@@ -247,6 +265,24 @@ pub fn filter(items: Vec<Item>, q: &str) -> Vec<Item> {
                 };
             (base, it)
         })
+        .map(|(base, mut it)| {
+            // sessão: casou no título ou na pasta vem antes; senão, no que o usuário escreveu
+            if let Some((said, _)) = &it.session {
+                let title = if q.is_empty() {
+                    0
+                } else {
+                    fuzzy(q, &format!("{} {}", it.title, it.key))
+                };
+                if title >= 0 {
+                    return (title, it);
+                }
+                if let Some(h) = said.hit(&q.to_lowercase()) {
+                    it.hit = Some(h.to_string());
+                    return (0, it);
+                }
+            }
+            (base, it)
+        })
         .filter(|(s, _)| *s >= 0)
         .collect();
     scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
@@ -265,7 +301,7 @@ pub struct CommandPalette {
     selected: usize,
     items: Vec<Item>,
     all: Vec<Item>,
-    placeholder: &'static str,
+    placeholder: SharedString,
     empty: &'static str,
     focus: FocusHandle,
     theme: Theme,
@@ -278,7 +314,7 @@ impl CommandPalette {
     pub fn new(
         theme: Theme,
         all: Vec<Item>,
-        placeholder: &'static str,
+        placeholder: impl Into<SharedString>,
         empty: &'static str,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -287,7 +323,7 @@ impl CommandPalette {
             selected: 0,
             items: Vec::new(),
             all,
-            placeholder,
+            placeholder: placeholder.into(),
             empty,
             focus: cx.focus_handle(),
             theme,
@@ -299,6 +335,18 @@ impl CommandPalette {
 
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    pub fn set_items(&mut self, all: Vec<Item>, placeholder: impl Into<SharedString>) {
+        self.all = all;
+        self.placeholder = placeholder.into();
+        let sel = self.selected;
+        self.items = filter(self.all.clone(), &self.query);
+        self.selected = sel.min(self.items.len().saturating_sub(1));
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
+        self.placeholder = placeholder.into();
     }
 
     fn refilter(&mut self) {
@@ -426,7 +474,12 @@ impl Render for CommandPalette {
                 .size_full(),
             )
             .when(self.query.is_empty(), |d| {
-                d.child(div().text_color(t.muted).child(self.placeholder))
+                d.child(
+                    div()
+                        .text_color(t.muted)
+                        .truncate()
+                        .child(self.placeholder.clone()),
+                )
             })
             .when(!self.query.is_empty(), |d| d.child(self.query.clone()))
             .child(div().w(px(1.)).h(px(16.)).ml(px(1.)).bg(t.fg));
@@ -476,7 +529,27 @@ impl Render for CommandPalette {
                                 .child(tag),
                         )
                     })
-                    .child(it.title.clone())
+                    .child({
+                        let title = match &it.session {
+                            Some((_, true)) => {
+                                div().italic().truncate().child(format!("“{}”", it.title))
+                            }
+                            Some(_) => div().truncate().child(it.title.clone()),
+                            None => div().child(it.title.clone()),
+                        };
+                        div().flex().flex_col().min_w_0().child(title).when_some(
+                            it.hit.clone(),
+                            |d, h| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(t.comment)
+                                        .child(format!("você escreveu: “{h}”")),
+                                )
+                            },
+                        )
+                    })
                     .child(div().flex_1())
                     .when(!it.key.is_empty(), |d| {
                         d.child(

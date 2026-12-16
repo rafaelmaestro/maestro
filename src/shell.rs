@@ -2,6 +2,7 @@ use gpui_kit::{prelude::FluentBuilder, *};
 
 use std::time::Duration;
 
+use crate::context_menu::{ContextMenu, Entry, danger, item};
 use crate::{
     agents_view::{self, AgentsView},
     ask::{AskEvent, AskView, KEvent, KcmdView},
@@ -51,6 +52,10 @@ pub struct Shell {
     /// o editor preferido (rótulo do botão) e o menu "Abrir em" aberto
     editor_label: Option<&'static str>,
     open_in_menu: Option<Vec<(&'static str, &'static str)>>,
+    ctx_menu: Option<ContextMenu>,
+    sess_index: std::sync::Arc<std::sync::Mutex<Option<crate::session_index::Index>>>,
+    recent: Option<std::sync::Arc<Vec<crate::session_index::Recent>>>,
+    sess_pal: Option<WeakEntity<CommandPalette>>,
     /// (id, texto, patch que refaz o que foi desfeito)
     toasts: Vec<(usize, String, Option<Redo>)>,
     /// toast de notificação de MR: id do toast → `path!iid` do "Abrir"
@@ -470,6 +475,9 @@ impl Shell {
                     SidebarEvent::OpenReviewAt(p) => this.want_review_at = Some(p.clone()),
                     SidebarEvent::Stack(wt, st) => this.want_stack = Some((wt.clone(), *st)),
                     SidebarEvent::Remove(wt) => this.want_remove = Some(wt.clone()),
+                    SidebarEvent::Menu(m, at) => {
+                        this.ctx_menu = Some(ContextMenu::new(*at, row_entries(m)))
+                    }
                 }
                 cx.notify();
             })
@@ -517,7 +525,7 @@ impl Shell {
             }
         })
         .detach();
-        Self {
+        let mut this = Self {
             sidebar,
             terminal,
             theme,
@@ -536,6 +544,10 @@ impl Shell {
             editor_label: crate::open_in::preferred(&crate::open_in::detect())
                 .map(|f| f.editor.label),
             open_in_menu: None,
+            ctx_menu: None,
+            sess_index: Default::default(),
+            recent: None,
+            sess_pal: None,
             toasts: Vec::new(),
             toast_open: Vec::new(),
             want_merge: None,
@@ -592,7 +604,10 @@ impl Shell {
             remote_dlg: false,
             remote_busy: false,
             _remote_tick: None,
-        }
+        };
+        // aquecida ao abrir: a primeira "Reabrir sessão…" já vem com a lista
+        this.refresh_sessions(cx);
+        this
     }
 
     fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -725,6 +740,8 @@ impl Shell {
                             String::new()
                         },
                         cmd: Some(Cmd::Feature(pane)),
+                        session: None,
+                        hit: None,
                         tag: None,
                     });
                 }
@@ -746,13 +763,14 @@ impl Shell {
     fn open_palette(
         &mut self,
         items: Vec<palette_cmd::Item>,
-        placeholder: &'static str,
+        placeholder: impl Into<SharedString>,
         empty: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         {
             let theme = self.theme.clone();
+            let placeholder = placeholder.into();
             let p = cx.new(|cx| CommandPalette::new(theme, items, placeholder, empty, cx));
             cx.subscribe_in(&p, window, |this, _, e: &palette_cmd::Event, window, cx| {
                 let cmd = match e {
@@ -889,6 +907,8 @@ impl Shell {
             title: title.into(),
             key: key.into(),
             cmd,
+            session: None,
+            hit: None,
             tag: None,
         };
         if self.remote.is_some() {
@@ -2078,6 +2098,8 @@ impl Shell {
                 title: format!("Tarefa: {}", t.name),
                 key: t.cmd.clone(),
                 cmd: Some(Cmd::Task(t.name, t.cmd)),
+                session: None,
+                hit: None,
                 tag: None,
             })
             .collect()
@@ -2361,6 +2383,250 @@ impl Shell {
         d
     }
 
+    fn session_items(recent: &[crate::session_index::Recent]) -> Vec<palette_cmd::Item> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        recent
+            .iter()
+            .map(|r| palette_cmd::Item {
+                title: r.title.clone(),
+                key: format!(
+                    "{} · {}",
+                    r.cwd
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".into()),
+                    crate::sidebar::ago(Duration::from_secs(now.saturating_sub(r.mtime)))
+                ),
+                cmd: Some(Cmd::Reopen(r.cwd.clone(), r.id.clone(), r.title.clone())),
+                tag: None,
+                session: Some((r.said.clone(), r.untitled)),
+                hit: None,
+            })
+            .collect()
+    }
+
+    fn sessions_placeholder(n: usize) -> String {
+        format!(
+            "{n} sess{} · busque no título, na pasta ou no que você escreveu",
+            if n == 1 { "ão" } else { "ões" }
+        )
+    }
+
+    fn open_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self
+            .recent
+            .as_deref()
+            .map(|r| Self::session_items(r))
+            .unwrap_or_default();
+        let placeholder = match &self.recent {
+            Some(r) => Self::sessions_placeholder(r.len()),
+            None => "Lendo as sessões do Claude…".into(),
+        };
+        self.open_palette(
+            items,
+            placeholder,
+            "Nenhuma sessão do Claude para reabrir",
+            window,
+            cx,
+        );
+        self.sess_pal = self.palette.as_ref().map(|p| p.downgrade());
+        self.refresh_sessions(cx);
+    }
+
+    fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        let ix = self.sess_index.clone();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (d, t) = (done.clone(), total.clone());
+        let job = cx.background_executor().spawn(async move {
+            use crate::session_index::{Index, index_file, projects_dir};
+            let mut g = ix.lock().unwrap_or_else(|e| e.into_inner());
+            let f = index_file();
+            let ix = g.get_or_insert_with(|| Index::load(&f));
+            if ix.refresh(&projects_dir(), &d, &t) {
+                let _ = ix.save(&f);
+            }
+            std::sync::Arc::new(ix.recent())
+        });
+        cx.spawn(async move |this, cx| {
+            let mut job = std::pin::pin!(job);
+            let recent = loop {
+                let timer = cx.background_executor().timer(Duration::from_millis(120));
+                match futures::future::select(job.as_mut(), timer).await {
+                    futures::future::Either::Left((r, _)) => break r,
+                    futures::future::Either::Right(_) => {
+                        let (d, t) = (
+                            done.load(std::sync::atomic::Ordering::Relaxed),
+                            total.load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                        if t > 20 {
+                            let _ = this.update(cx, |this, cx| {
+                                if let Some(p) = this.sess_pal.as_ref().and_then(|p| p.upgrade()) {
+                                    p.update(cx, |p, cx| {
+                                        p.set_placeholder(format!(
+                                            "Indexando sessões do Claude… {d}/{t}"
+                                        ));
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(p) = this.sess_pal.as_ref().and_then(|p| p.upgrade()) {
+                    let items = Self::session_items(&recent);
+                    p.update(cx, |p, cx| {
+                        p.set_items(items, Self::sessions_placeholder(recent.len()));
+                        cx.notify();
+                    });
+                }
+                this.recent = Some(recent);
+            });
+        })
+        .detach();
+    }
+
+    fn reopen(
+        &mut self,
+        cwd: std::path::PathBuf,
+        id: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self.sidebar.clone() else {
+            return;
+        };
+        if let Some(p) = s.read(cx).open_session(&id, &cwd, &title) {
+            self.toast(format!("“{title}” já está aberta: foquei o pane dela"), cx);
+            return self.run(Cmd::Go(Go::Pane(p)), window, cx);
+        }
+        let inv = feature::find_by_path(&cwd);
+        let live_ws = inv
+            .as_ref()
+            .and_then(|i| i.workspace_id.clone())
+            .filter(|w| s.read(cx).workspaces.iter().any(|x| &x.workspace_id == w));
+        let herdr = s.update(cx, |s, _| {
+            s.fresh = live_ws.is_none();
+            s.herdr()
+        });
+        let label = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let env = inv.as_ref().map(|i| {
+            serde_json::json!({ "PORT": i.port.to_string(), "COMPOSE_PROJECT_NAME": i.compose_project })
+        });
+        let cmd = format!("claude --resume {id}\r");
+        let job = cx.background_executor().spawn(async move {
+            let target = live_ws.and_then(|w| {
+                herdr.panes().ok().and_then(|v| {
+                    v["panes"].as_array()?.iter().find_map(|p| {
+                        (p["workspace_id"] == w.as_str())
+                            .then(|| p["pane_id"].as_str().map(String::from))
+                            .flatten()
+                    })
+                })
+            });
+            let pane = match target {
+                Some(t) => herdr
+                    .call(
+                        "pane.split",
+                        with_env(
+                            serde_json::json!({ "direction": "right", "cwd": cwd,
+                            "target_pane_id": t, "focus": true }),
+                            &env,
+                        ),
+                    )
+                    .ok()
+                    .and_then(|v| v["pane"]["pane_id"].as_str().map(String::from)),
+                None => herdr
+                    .call(
+                        "workspace.create",
+                        with_env(
+                            serde_json::json!({ "cwd": cwd, "label": label, "focus": true }),
+                            &env,
+                        ),
+                    )
+                    .ok()
+                    .and_then(|v| v["root_pane"]["pane_id"].as_str().map(String::from)),
+            }?;
+            herdr
+                .call(
+                    "pane.send_text",
+                    serde_json::json!({ "pane_id": pane, "text": cmd }),
+                )
+                .ok()?;
+            Some(pane)
+        });
+        cx.spawn(async move |this, cx| {
+            let pane = job.await;
+            let _ = this.update(cx, |this, cx| match pane {
+                Some(p) => {
+                    s.update(cx, |s, _| s.note_reopened(id, p));
+                    this.toast(
+                        format!(
+                            "Reabrindo “{title}” · se ela estiver aberta fora do Maestro, feche lá"
+                        ),
+                        cx,
+                    );
+                }
+                None => this.toast("O herdr não abriu o terminal da sessão".into(), cx),
+            });
+        })
+        .detach();
+        self.leave_modes();
+        window.focus(&self.terminal.read(cx).focus_handle(), cx);
+    }
+
+    fn open_tab_menu(&mut self, i: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(s) = &self.sidebar else { return };
+        let s = s.read(cx);
+        let Some(w) = s.works.get(i) else { return };
+        let mut e = vec![
+            item(
+                if w.marked {
+                    "Desmarcar em andamento"
+                } else {
+                    "⚑ Marcar em andamento"
+                },
+                "",
+                Cmd::ToggleMark(Some(i)),
+            ),
+            Entry::Sep,
+            item("Ir para esta aba", "", Cmd::Work(i)),
+        ];
+        if let Some(dir) = s.work_dir(i) {
+            let root =
+                crate::herdr::repo_root(&dir).map_or(dir.clone(), std::path::Path::to_path_buf);
+            e.extend([
+                item(
+                    "Nova aba neste repo",
+                    "Alt+T",
+                    Cmd::OpenWork(crate::herdr::main_repo(&root)),
+                ),
+                item(
+                    "Abrir no editor",
+                    "Ctrl+Shift+O",
+                    Cmd::OpenDir(root.clone()),
+                ),
+                item("Copiar caminho", "", Cmd::CopyPath(root)),
+            ]);
+        }
+        e.extend([
+            Entry::Sep,
+            item("Reabrir sessão do Claude…", "", Cmd::ReopenMenu),
+            Entry::Sep,
+            danger("Fechar aba", "Alt+W", Cmd::CloseWork(Some(i))),
+        ]);
+        self.ctx_menu = Some(ContextMenu::new(at, e));
+        cx.notify();
+    }
+
     fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         let sidebar = self.sidebar.clone();
         let focus = |pane: Option<String>, cx: &mut Context<Self>| {
@@ -2396,6 +2662,8 @@ impl Shell {
                     .map(|i| palette_cmd::Item {
                         title: i.text,
                         key: String::new(),
+                        session: None,
+                        hit: None,
                         tag: Some((
                             i.tag.into(),
                             match i.p {
@@ -2514,6 +2782,8 @@ impl Shell {
                         title: format!("{} · outro trabalho no mesmo repo", name(t)),
                         key: dir(t),
                         cmd: Some(Cmd::OpenWork(t.clone())),
+                        session: None,
+                        hit: None,
                         tag: None,
                     })
                     .collect();
@@ -2521,6 +2791,8 @@ impl Shell {
                     title: name(r),
                     key: dir(r),
                     cmd: Some(Cmd::OpenWork(r.clone())),
+                    session: None,
+                    hit: None,
                     tag: None,
                 }));
                 items.push(palette_cmd::Item {
@@ -2529,6 +2801,8 @@ impl Shell {
                     cmd: Some(Cmd::OpenWork(std::path::PathBuf::from(
                         std::env::var("HOME").unwrap_or_default(),
                     ))),
+                    session: None,
+                    hit: None,
                     tag: None,
                 });
                 return self.open_palette(
@@ -2539,6 +2813,45 @@ impl Shell {
                     cx,
                 );
             }
+            Cmd::ToggleMark(i) => {
+                let Some(s) = self.sidebar.clone() else {
+                    return;
+                };
+                let on = s.update(cx, |s, cx| {
+                    let i = i.unwrap_or(s.cur);
+                    s.toggle_mark(i, cx)
+                });
+                if let Some(on) = on {
+                    let msg = if on {
+                        "Aba marcada em andamento · botão direito → Desmarcar"
+                    } else {
+                        "Aba desmarcada"
+                    };
+                    self.toast(msg.into(), cx);
+                }
+            }
+            Cmd::FocusWorkspace(id) => {
+                if let Some(s) = &self.sidebar {
+                    s.read(cx).focus_workspace(id);
+                }
+                self.leave_modes();
+                window.focus(&self.terminal.read(cx).focus_handle(), cx);
+            }
+            Cmd::OpenDir(dir) => {
+                let msg = crate::open_in::open(&dir, None, None);
+                self.toast(msg, cx);
+            }
+            Cmd::CopyPath(dir) => {
+                let p = dir.to_string_lossy().into_owned();
+                cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
+                self.toast(format!("Copiado: {}", crate::sidebar::tilde(&p)), cx);
+            }
+            Cmd::RemoveAt(wt) => {
+                self.want_remove = Some(wt);
+                cx.notify();
+            }
+            Cmd::ReopenMenu => return self.open_sessions(window, cx),
+            Cmd::Reopen(cwd, id, title) => return self.reopen(cwd, id, title, window, cx),
             Cmd::OpenWork(dir) => {
                 let Some(s) = self.sidebar.clone() else {
                     return;
@@ -2767,6 +3080,8 @@ impl Shell {
                         ),
                         key: format!(":{port}"),
                         cmd: Some(Cmd::Tunnel(name)),
+                        session: None,
+                        hit: None,
                         tag: prd.then(|| ("prd".to_string(), red)),
                     })
                     .collect();
@@ -2872,6 +3187,8 @@ impl Shell {
                             .unwrap_or_default(),
                         key: String::new(),
                         cmd: Some(Cmd::AddRepo(r)),
+                        session: None,
+                        hit: None,
                         tag: None,
                     })
                     .collect();
@@ -3386,6 +3703,7 @@ impl Shell {
         for i in 0..s.works.len() {
             let on = i == s.cur;
             let (repo, branch) = s.work_label(i);
+            let marked = s.works[i].marked;
             let mark = s.work_status(i).map(|st| {
                 div()
                     .text_color(self.status_color(st))
@@ -3408,6 +3726,15 @@ impl Shell {
                     .when(on, |d| d.bg(t.panel).text_color(t.fg))
                     .when(!on, |d| d.hover(|d| d.bg(t.panel)))
                     .on_click(cx.listener(move |this, _, w, cx| this.run(Cmd::Work(i), w, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_tab_menu(i, e.position, cx);
+                        }),
+                    )
+                    .when(marked, |d| d.border_t_2().border_color(t.accent))
+                    .children(marked.then(|| div().text_color(t.accent).child("⚑")))
                     .children(mark)
                     .child(
                         div()
@@ -4208,6 +4535,23 @@ impl Render for Shell {
             .relative()
             .child(tour::anchor(&self.anchors, "root"))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if let Some(m) = this.ctx_menu.as_mut() {
+                    cx.stop_propagation();
+                    match e.keystroke.key.as_str() {
+                        "up" => m.step(-1),
+                        "down" => m.step(1),
+                        "enter" => {
+                            let c = m.chosen(m.sel);
+                            this.ctx_menu = None;
+                            if let Some(c) = c {
+                                return this.run(c, window, cx);
+                            }
+                        }
+                        "escape" => this.ctx_menu = None,
+                        _ => {}
+                    }
+                    return cx.notify();
+                }
                 if this.focus_arrow(&e.keystroke, window, cx) {
                     return cx.stop_propagation();
                 }
@@ -4377,6 +4721,27 @@ impl Render for Shell {
             .child(self.hints(cx))
             .child(self.status(cx))
             .children(overlay)
+            .children(self.ctx_menu.as_ref().map(|m| {
+                let me = cx.entity().downgrade();
+                let out = me.clone();
+                m.render(
+                    &t,
+                    move |i, w, cx| {
+                        let _ = me.update(cx, |this, cx| {
+                            if let Some(c) = this.ctx_menu.take().and_then(|m| m.chosen(i)) {
+                                this.run(c, w, cx);
+                            }
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = out.update(cx, |this, cx| {
+                            this.ctx_menu = None;
+                            cx.notify();
+                        });
+                    },
+                )
+            }))
             .children(self.kcmd.clone().map(|k| {
                 // o `.kpop` do protótipo: acima do terminal, sem escurecer a tela
                 div()
@@ -4678,4 +5043,42 @@ impl Render for Shell {
             // por último, para ficar por cima do conteúdo
             .children(resize_edges())
     }
+}
+
+fn row_entries(m: &crate::sidebar::RowMenu) -> Vec<Entry> {
+    let mut e = Vec::new();
+    match (&m.pane, &m.workspace) {
+        (Some(p), _) => e.push(item("Ir para", "", Cmd::Go(Go::Pane(p.clone())))),
+        (None, Some(w)) => e.push(item("Ir para", "", Cmd::FocusWorkspace(w.clone()))),
+        (None, None) => {}
+    }
+    if let (Some(p), Some(d)) = (&m.pane, &m.dir) {
+        e.push(item(
+            "Revisar mudanças",
+            "Ctrl+Shift+E",
+            Cmd::Go(Go::Review(p.clone(), d.clone())),
+        ));
+    }
+    if let Some(d) = &m.dir {
+        e.push(item(
+            "Abrir no editor",
+            "Ctrl+Shift+O",
+            Cmd::OpenDir(d.clone()),
+        ));
+        e.push(item("Copiar caminho", "", Cmd::CopyPath(d.clone())));
+    }
+    e.push(Entry::Sep);
+    e.push(item("Reabrir sessão do Claude…", "", Cmd::ReopenMenu));
+    if let Some(wt) = &m.feature {
+        e.push(Entry::Sep);
+        e.push(danger("Remover a feature…", "", Cmd::RemoveAt(wt.clone())));
+    }
+    e
+}
+
+fn with_env(mut v: serde_json::Value, env: &Option<serde_json::Value>) -> serde_json::Value {
+    if let Some(e) = env {
+        v["env"] = e.clone();
+    }
+    v
 }

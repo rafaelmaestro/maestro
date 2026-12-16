@@ -552,3 +552,16 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] Commits dos agentes sem `Co-Authored-By` (settings + prompt)
 - [x] Testado com claude real: hook sem `DATABASE_URL` → commit com `--no-verify`, sem atribuição
 - [x] PR com CI verde (#104)
+
+## Menu de botão direito e reabrir sessão
+
+Extensão do protótipo (não existe no aprovado): https://claude.ai/artifact/6iV8n6LCeKQa4ybFgjKiop
+
+- [x] Menu de contexto (componente, faixa de abas, lateral)
+- [x] Marca "em andamento" na aba (salva com as abas, paleta)
+- [x] Índice de sessões incremental (leitura, refresh, disco, medição)
+  - Medido em 16/12 nas sessões reais (só leitura, release): 187 arquivos, 97 reabríveis, 1,1 MB digitados · montar 0,85 s · atualizar sem mudança 2,5 ms · buscar em tudo 0,2 ms
+- [x] Paleta "Reabrir sessão…" e reabrir (busca no que você escreveu, já aberta, env da feature)
+- [x] cargo test, clippy, fmt
+- [x] App de teste com prints (menu na aba e na lateral, Esc/setas, marca volta ao reiniciar e some ao fechar, busca por mensagem, PORT=4123 na feature reaberta, sessão já aberta só foca)
+- [ ] PR com CI verde
