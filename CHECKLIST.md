@@ -564,4 +564,4 @@ Extensão do protótipo (não existe no aprovado): https://claude.ai/artifact/6i
 - [x] Paleta "Reabrir sessão…" e reabrir (busca no que você escreveu, já aberta, env da feature)
 - [x] cargo test, clippy, fmt
 - [x] App de teste com prints (menu na aba e na lateral, Esc/setas, marca volta ao reiniciar e some ao fechar, busca por mensagem, PORT=4123 na feature reaberta, sessão já aberta só foca)
-- [ ] PR com CI verde
+- [x] PR com CI verde (#105)
