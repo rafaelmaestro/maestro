@@ -20,6 +20,7 @@ pub struct Theme {
     pub ok: Hsla,
     pub cyan: Hsla,
     pub orange: Hsla,
+    pub bad: Hsla,
     pub sans: &'static str,
     pub mono: String,
 }
@@ -40,6 +41,7 @@ impl Theme {
             ok: hsla(p.ansi[2]),
             cyan: hsla(p.ansi[6]),
             orange: rgb(0xffb86c).into(),
+            bad: hsla(p.ansi[1]),
             sans: "IBM Plex Sans",
             mono,
         }

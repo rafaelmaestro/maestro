@@ -41,6 +41,15 @@ pub enum SidebarEvent {
     Stack(PathBuf, Stack),
     /// o × do card: remover a feature daquela worktree
     Remove(PathBuf),
+    Menu(RowMenu, Point<Pixels>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowMenu {
+    pub pane: Option<String>,
+    pub workspace: Option<String>,
+    pub dir: Option<PathBuf>,
+    pub feature: Option<PathBuf>,
 }
 
 impl EventEmitter<SidebarEvent> for Sidebar {}
@@ -89,6 +98,8 @@ pub struct Sidebar {
     /// por worktree principal da filha: o que a pilha pede
     stacks: HashMap<PathBuf, Stack>,
     sessions: Arc<Mutex<Sessions>>,
+    reopened: HashMap<String, String>,
+    me: WeakEntity<Self>,
     anchors: Anchors,
     theme: Theme,
     _poll: Task<()>,
@@ -126,6 +137,8 @@ pub struct Work {
     id: u64,
     pub ws: Vec<String>,
     pub last: String,
+    #[serde(default)]
+    pub marked: bool,
 }
 
 pub struct Repo {
@@ -152,6 +165,7 @@ struct Row {
     /// linhas embaixo do card: os outros repos e a pílula da pilha
     extra: Vec<AnyElement>,
     rm: Option<AnyElement>,
+    menu: Option<RowMenu>,
 }
 
 impl Sidebar {
@@ -385,6 +399,8 @@ impl Sidebar {
         let works_file = works_file(herdr.session());
         let works = load_works(&works_file);
         Self {
+            me: cx.entity().downgrade(),
+            reopened: HashMap::new(),
             next_work: works.iter().map(|w| w.id).max().unwrap_or(0),
             inited: !works.is_empty(),
             works,
@@ -533,6 +549,7 @@ impl Sidebar {
                         id: self.next_work,
                         ws: vec![id.clone()],
                         last: id,
+                        marked: false,
                     });
                 }
             }
@@ -582,6 +599,33 @@ impl Sidebar {
                 None,
             ),
         }
+    }
+
+    pub fn note_reopened(&mut self, session: String, pane: String) {
+        self.reopened.insert(session, pane);
+    }
+
+    /// Sem título igual não conta: um Claude novo no mesmo repo não é a sessão escolhida.
+    pub fn open_session(&self, id: &str, cwd: &Path, title: &str) -> Option<String> {
+        already_open(
+            self.reopened.get(id).map(String::as_str),
+            &self.agents,
+            cwd,
+            title,
+        )
+    }
+
+    pub fn work_dir(&self, i: usize) -> Option<PathBuf> {
+        self.ws_cwd.get(&self.works.get(i)?.last).map(PathBuf::from)
+    }
+
+    pub fn toggle_mark(&mut self, i: usize, cx: &mut Context<Self>) -> Option<bool> {
+        let w = self.works.get_mut(i)?;
+        w.marked = !w.marked;
+        let on = w.marked;
+        save_works(&self.works_file, &self.works);
+        cx.notify();
+        Some(on)
     }
 
     /// O estado mais urgente dos Claudes da aba (`Blocked` > `Working`).
@@ -1062,6 +1106,12 @@ impl Sidebar {
             child: false,
             extra: Vec::new(),
             rm: None,
+            menu: Some(RowMenu {
+                pane: Some(a.pane_id.clone()),
+                workspace: None,
+                feature: self.inv_of(a).and(wt.clone()),
+                dir: wt,
+            }),
         }
     }
 
@@ -1093,6 +1143,16 @@ impl Sidebar {
                 )
             })
             .on_click(move |_, _, cx| on_click(cx))
+            .when_some(r.menu.clone(), |d, m| {
+                let this = self.me.clone();
+                d.on_mouse_down(MouseButton::Right, move |e, _, cx| {
+                    cx.stop_propagation();
+                    let at = e.position;
+                    if let Some(s) = this.upgrade() {
+                        s.update(cx, |_, cx| cx.emit(SidebarEvent::Menu(m.clone(), at)));
+                    }
+                })
+            })
             .when_some(r.unseen, |d, c| {
                 d.child(
                     div()
@@ -1598,6 +1658,7 @@ impl Render for Sidebar {
                     child: false,
                     extra: Vec::new(),
                     rm: None,
+                    menu: None,
                 },
                 {
                     let this = this.clone();
@@ -1739,6 +1800,12 @@ impl Render for Sidebar {
                 child: false,
                 extra: Vec::new(),
                 rm: None,
+                menu: Some(RowMenu {
+                    pane: None,
+                    workspace: Some(w.workspace_id.clone()),
+                    dir: self.ws_cwd.get(&w.workspace_id).map(PathBuf::from),
+                    feature: None,
+                }),
             };
             terms = terms.child(self.row(row, move |cx| {
                 this.update(cx, |s, cx| s.pick(|s| s.focus_workspace(id.clone()), cx))
@@ -1775,6 +1842,23 @@ impl Render for Sidebar {
     }
 }
 
+fn already_open(
+    reopened: Option<&str>,
+    agents: &[Agent],
+    cwd: &Path,
+    session_title: &str,
+) -> Option<String> {
+    if let Some(p) = reopened
+        && agents.iter().any(|a| a.pane_id == p)
+    {
+        return Some(p.to_string());
+    }
+    agents
+        .iter()
+        .find(|a| Path::new(&a.cwd) == cwd && title(a) == session_title)
+        .map(|a| a.pane_id.clone())
+}
+
 /// O pane em foco manda: com `cd ~` a lateral fica sem repo; os Claudes da aba só valem sem foco conhecido.
 fn pick_worktree<'a>(
     focused: Option<&str>,
@@ -1789,7 +1873,7 @@ fn pick_worktree<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Work, ago, load_works, pick_worktree, save_works, title};
+    use super::{Work, ago, already_open, load_works, pick_worktree, save_works, title};
 
     #[test]
     fn lateral_segue_a_pasta_do_pane_em_foco() {
@@ -1819,18 +1903,52 @@ mod tests {
                 id: 1,
                 ws: vec!["w1".into(), "w3".into()],
                 last: "w3".into(),
+                marked: true,
             },
             Work {
                 id: 4,
                 ws: vec!["w2".into()],
                 last: "w2".into(),
+                marked: false,
             },
         ];
         save_works(&f, &works);
         assert_eq!(load_works(&f), works);
+        std::fs::write(&f, r#"[{"id":2,"ws":["w5"],"last":"w5"}]"#).unwrap();
+        assert!(
+            !load_works(&f)[0].marked,
+            "arquivo de antes da marca carrega"
+        );
         std::fs::write(&f, "{corrompido").unwrap();
         assert!(load_works(&f).is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sessao_ja_aberta() {
+        let agent = |pane: &str, t: Option<&str>| Agent {
+            pane_id: pane.into(),
+            tab_id: "t".into(),
+            workspace_id: "w".into(),
+            agent: "claude".into(),
+            agent_status: Status::Idle,
+            terminal_title_stripped: t.map(Into::into),
+            cwd: "/repo".into(),
+            focused: false,
+        };
+        let cwd = std::path::Path::new("/repo");
+        let sem_titulo = [agent("p1", None)];
+        assert_eq!(already_open(None, &sem_titulo, cwd, "Healthcheck"), None);
+        let com_titulo = [agent("p1", None), agent("p2", Some("✳ Healthcheck"))];
+        assert_eq!(
+            already_open(None, &com_titulo, cwd, "Healthcheck"),
+            Some("p2".into())
+        );
+        assert_eq!(
+            already_open(Some("p1"), &sem_titulo, cwd, "Outra"),
+            Some("p1".into())
+        );
+        assert_eq!(already_open(Some("p9"), &sem_titulo, cwd, "Outra"), None);
     }
 
     #[test]
