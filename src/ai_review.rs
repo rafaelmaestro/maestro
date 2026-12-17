@@ -768,11 +768,31 @@ fn approve(r: &Row, e: &mut Entry, summary: &str) -> Option<String> {
             None
         }
         Err(err) => {
-            e.why = format!("não consegui aprovar: {err}");
+            let base = format!("projects/{}/merge_requests/{}", mrs::enc(&r.path), r.iid);
+            e.why = refused(
+                &mrs::read(&base, false).unwrap_or_default(),
+                &mrs::read(&format!("{base}/approvals"), false).unwrap_or_default(),
+                &mrs::me().unwrap_or_default(),
+            )
+            .map_or_else(|| format!("não consegui aprovar: {err}"), str::to_string);
             e.decision = "human".into();
             Some("não consegui aprovar".to_string())
         }
     }
+}
+
+/// O GitLab responde 401 a todo approve recusado: pergunta a ele o motivo.
+fn refused(detail: &Value, approvals: &Value, me: &str) -> Option<&'static str> {
+    match detail["state"].as_str() {
+        Some("merged") => return Some("o MR foi mergeado antes de eu terminar"),
+        Some("closed") => return Some("o MR foi fechado antes de eu terminar"),
+        _ => {}
+    }
+    if !me.is_empty() && detail["author"]["username"] == me {
+        return Some("você é o autor e o projeto não deixa o autor aprovar");
+    }
+    (approvals["user_can_approve"] == false)
+        .then_some("o projeto não deixa você aprovar (você tem commit no MR?)")
 }
 
 fn ask_threads(r: &Row, e: &mut Entry, summary: &str) {
@@ -1436,6 +1456,27 @@ mod gate_tests {
             "não sobrescreve config inválida"
         );
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn approve_recusado_diz_o_motivo() {
+        let can = json!({"user_can_approve": true});
+        let open = json!({"state": "opened", "author": {"username": "x"}});
+        assert_eq!(refused(&open, &can, "eu"), None);
+        assert!(
+            refused(&json!({"state": "merged"}), &can, "eu")
+                .unwrap()
+                .contains("mergeado")
+        );
+        assert!(
+            refused(&json!({"state": "closed"}), &can, "eu")
+                .unwrap()
+                .contains("fechado")
+        );
+        let mine = json!({"state": "opened", "author": {"username": "eu"}});
+        assert!(refused(&mine, &can, "eu").unwrap().contains("autor"));
+        let no = json!({"user_can_approve": false});
+        assert!(refused(&open, &no, "eu").unwrap().contains("commit"));
     }
 
     #[test]
