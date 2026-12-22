@@ -44,7 +44,9 @@ pub struct Shell {
     palette: Option<Entity<CommandPalette>>,
     dialog: Option<Entity<NewFeature>>,
     confirm: Option<Entity<Confirm>>,
+    /// a busca vive aqui mesmo com o diálogo fechado
     cleanup: Option<Entity<Cleanup>>,
+    cleanup_open: bool,
     compare: Option<Entity<Compare>>,
     /// a gaveta "Perguntar ao Claude" e o Ctrl+Shift+K
     ask: Option<Entity<AskView>>,
@@ -127,6 +129,7 @@ pub struct Shell {
     _blink: Option<Task<()>>,
     toast_seq: usize,
     want_dialog: bool,
+    want_cleanup: bool,
     left: bool,
     /// o acesso remoto ligado, o QR dele e o diálogo na tela
     remote: Option<crate::remote::Remote>,
@@ -454,6 +457,7 @@ impl Shell {
             cx.subscribe(s, |this: &mut Self, _, e: &SidebarEvent, cx| {
                 match e {
                     SidebarEvent::NewFeature => this.want_dialog = true,
+                    SidebarEvent::Cleanup => this.want_cleanup = true,
                     SidebarEvent::OpenReview(p) => this.want_review = Some(Some(p.clone())),
                     SidebarEvent::OpenIn(p) => this.open_in(p.clone().map(|p| (p, 1)), None, cx),
                     SidebarEvent::Merged(wt, iid, branch) => {
@@ -538,6 +542,7 @@ impl Shell {
             dialog: None,
             confirm: None,
             cleanup: None,
+            cleanup_open: false,
             compare: None,
             ask: None,
             kcmd: None,
@@ -598,6 +603,7 @@ impl Shell {
             _blink: None,
             toast_seq: 0,
             want_dialog: false,
+            want_cleanup: false,
             left: true,
             remote: None,
             remote_qr: Vec::new(),
@@ -3231,31 +3237,94 @@ impl Shell {
                 .detach();
             }
             Cmd::Cleanup => {
-                let repos = self
-                    .sidebar
-                    .as_ref()
-                    .map(|s| s.read(cx).repo_paths())
-                    .unwrap_or_default();
-                let theme = self.theme.clone();
-                let c = cx.new(|cx| Cleanup::new(repos, theme, window, cx));
-                cx.subscribe_in(&c, window, |this, _, e: &cleanup::Event, window, cx| {
-                    let cleanup::Event::Done(msg) = e;
-                    this.cleanup = None;
-                    if let Some(m) = msg.clone() {
-                        this.toast(m, cx);
-                    }
-                    window.focus(&this.terminal.read(cx).focus_handle(), cx);
+                if let Some(c) = self.cleanup.clone() {
+                    self.cleanup_open = true;
+                    let theme = self.theme.clone();
+                    c.update(cx, |c, cx| c.show(theme, window, cx));
                     cx.notify();
-                })
-                .detach();
-                self.cleanup = Some(c);
-                cx.notify();
-                return;
+                    return;
+                }
+                self.start_cleanup(window, cx);
             }
         }
         window.focus(&self.terminal.read(cx).focus_handle(), cx);
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn start_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (repos, herdr) = self
+            .sidebar
+            .as_ref()
+            .map(|s| (s.read(cx).repo_paths(), s.read(cx).herdr()))
+            .unzip();
+        let repos = repos.unwrap_or_default();
+        let scan: cleanup::Scan = std::sync::Arc::new(move || {
+            // sem a lista de panes, uma worktree aberta passaria por solta
+            let mut in_use = match &herdr {
+                Some(h) => crate::herdr::pane_cwds(&h.panes().map_err(|e| e.to_string())?),
+                None => Vec::new(),
+            };
+            in_use.extend(std::env::current_dir());
+            let wt_repos = feature::repos_under(&crate::mrs::repos_root());
+            Ok(feature::orphans(&repos, &wt_repos, &in_use))
+        });
+        let theme = self.theme.clone();
+        let c = cx.new(|cx| Cleanup::new(scan, theme, cx));
+        cx.observe(&c, |this, c, cx| {
+            // o Done já soltou esta limpeza; um notify atrasado não pode repor o texto
+            if this.cleanup.as_ref() == Some(&c) {
+                let s = c.read(cx).status();
+                this.cleanup_status(Some(s), cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&c, window, |this, c, e: &cleanup::Event, window, cx| {
+            let was_open = this.cleanup_open;
+            match e {
+                cleanup::Event::Ready if was_open => return,
+                cleanup::Event::Ready => {
+                    let n = c.read(cx).count();
+                    return this.toast(
+                        format!("Limpeza: {n} para rever; clique em Limpeza na lateral"),
+                        cx,
+                    );
+                }
+                cleanup::Event::Close => {
+                    if !c.read(cx).working() {
+                        this.cleanup = None;
+                        this.cleanup_status(None, cx);
+                    }
+                }
+                cleanup::Event::Done(msg) => {
+                    this.cleanup = None;
+                    this.cleanup_status(None, cx);
+                    this.toast(msg.clone(), cx);
+                }
+            }
+            this.cleanup_open = false;
+            // terminou em segundo plano: não rouba o foco de onde o usuário está
+            if was_open {
+                window.focus(&this.terminal.read(cx).focus_handle(), cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        let status = c.read(cx).status();
+        self.cleanup = Some(c);
+        self.cleanup_status(Some(status), cx);
+        self.toast("Limpeza: procurando em segundo plano".into(), cx);
+    }
+
+    fn cleanup_status(&self, status: Option<String>, cx: &mut Context<Self>) {
+        if let Some(s) = &self.sidebar {
+            s.update(cx, |s, cx| {
+                if s.cleanup != status {
+                    s.cleanup = status;
+                    cx.notify();
+                }
+            });
+        }
     }
 
     fn advance_tour(&mut self, cx: &mut Context<Self>) {
@@ -4326,6 +4395,9 @@ impl Render for Shell {
         if std::mem::take(&mut self.want_dialog) {
             self.open_new_feature(window, cx);
         }
+        if std::mem::take(&mut self.want_cleanup) {
+            self.run(palette_cmd::Cmd::Cleanup, window, cx);
+        }
         if self.confirm.is_none()
             && self.choice.is_none()
             && self.dialog.is_none()
@@ -4562,7 +4634,7 @@ impl Render for Shell {
                 let overlay = this.palette.is_some()
                     || this.dialog.is_some()
                     || this.confirm.is_some()
-                    || this.cleanup.is_some()
+                    || this.cleanup_open
                     || this.compare.is_some()
                     || this.choice.is_some()
                     || this
@@ -4821,7 +4893,7 @@ impl Render for Shell {
                     .occlude()
                     .child(d)
             }))
-            .children(self.cleanup.clone().map(|d| {
+            .children(self.cleanup.clone().filter(|_| self.cleanup_open).map(|d| {
                 div()
                     .absolute()
                     .top_0()

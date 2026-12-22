@@ -517,6 +517,17 @@ Verificado em 2026-10-15: incremental num clone do email-service desde `74cf8d2`
 - [x] PR com CI verde (#100)
 - Além do protótipo: estado "em draft", "CI vermelho" e "espera o CI" quando a revisão ainda não rodou (antes dizia "espera o autor"); sem a contagem do agente que tem zero MRs; o detalhe sem seleção cai no primeiro item visível
 
+## Limpeza: worktrees soltas
+
+- [x] Detecção: worktree solta em qualquer pasta dos repos de `repos_root()`, sem as de feature e as com pane aberto; registro sem pasta (`prune`); tamanho em disco
+- [x] Diálogo: branch, tamanho, ordenação pelo maior e total no botão
+- [x] Botão "Limpeza" na lateral sob "+ Nova feature"
+- [x] Busca e exclusão em segundo plano: o clique não abre tela; estado no botão da lateral, toast no fim, clicar abre o resultado
+- [x] Reconferir tudo antes de apagar (a lista pode ter ficado velha): o que mudou, foi aberto ou virou feature é pulado
+- Extensão do protótipo: ele não tem a Limpeza; botão e diálogo usam os mesmos componentes (borda tracejada da "+ Nova feature", `.dlg`, `.btn`)
+- [x] Verificação: app de teste num root descartável (busca, exclusão, foco, item que mudou é pulado)
+- [ ] Verificação: leitura (sem apagar) nos repos reais pelo app
+
 ## Backlog (não entra sem decisão)
 
 - Conflitos entre features (ripwire branch conflicts)

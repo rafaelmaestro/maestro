@@ -21,6 +21,7 @@ use crate::{
 
 pub enum SidebarEvent {
     NewFeature,
+    Cleanup,
     /// clique num arquivo de "Mudanças": abre a revisão nele
     OpenReview(String),
     /// `↗` na linha de "Mudanças": o arquivo no editor externo; `None` = a worktree
@@ -91,6 +92,8 @@ pub struct Sidebar {
     asks: HashMap<String, String>,
     /// o card "Auditoria": (rodando, k, m, aberta, pronta e não vista)
     pub audit: (bool, String, String, bool, bool),
+    /// o texto do botão Limpeza enquanto ela roda ou espera revisão (o shell preenche)
+    pub cleanup: Option<String>,
     /// o pane em foco, com ou sem Claude: dá o repo da lateral num terminal comum
     focused_cwd: Option<String>,
     /// por worktree principal: os outros repos da feature (nome, worktree, arquivos mudados)
@@ -425,6 +428,7 @@ impl Sidebar {
             agent_att: Vec::new(),
             asks: HashMap::new(),
             audit: (false, String::new(), "nunca rodou".into(), false, false),
+            cleanup: None,
             focused_cwd: None,
             extra: HashMap::new(),
             stacks: HashMap::new(),
@@ -1762,6 +1766,25 @@ impl Render for Sidebar {
                         .bg(t.panel)
                         .child("Alt+N"),
                 ),
+        );
+        col = col.child(
+            div()
+                .id("cleanup")
+                .cursor_pointer()
+                .hover(|d| d.text_color(t.fg).border_color(t.accent))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Cleanup)))
+                .mx(px(6.))
+                .mt(px(-4.))
+                .mb(px(8.))
+                .px(px(8.))
+                .py(px(4.))
+                .border_1()
+                .border_dashed()
+                .border_color(t.line)
+                .rounded(px(6.))
+                .text_size(px(13.))
+                .text_color(t.muted)
+                .child(self.cleanup.clone().unwrap_or("Limpeza".into())),
         );
         col = col.child(
             div()
