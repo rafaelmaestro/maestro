@@ -1102,12 +1102,16 @@ pub fn env_warning(inv: &Inventory, files: &[crate::diff::FileDiff]) -> Vec<(Str
 /// Algo no disco que nenhuma feature reconhece.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Orphan {
-    /// worktree em `<repo>.wt/` (onde o Maestro cria as dele) sem inventário
+    /// worktree secundária, em qualquer pasta, sem inventário e sem pane aberto nela
     Worktree {
         repo: PathBuf,
         path: PathBuf,
+        branch: Option<String>,
         dirty: bool,
+        size: Option<u64>,
     },
+    /// registros de worktree cuja pasta sumiu
+    Prunable { repo: PathBuf, count: usize },
     /// inventário cuja worktree já não existe
     Inventory { id: String, branch: String },
     /// `refs/maestro/<id>/…` de uma feature que não existe mais
@@ -1121,13 +1125,29 @@ pub enum Orphan {
 impl Orphan {
     pub fn label(&self) -> (String, String) {
         match self {
-            Orphan::Worktree { path, dirty, .. } => (
-                path.display().to_string(),
+            Orphan::Worktree {
+                path,
+                branch,
+                dirty,
+                size,
+                ..
+            } => {
+                let mut why = format!(
+                    "{} · {}",
+                    branch.as_deref().unwrap_or("sem branch"),
+                    size.map_or("…".into(), fmt_size)
+                );
                 if *dirty {
-                    "worktree sem feature, com mudanças não commitadas".into()
-                } else {
-                    "worktree sem feature".into()
-                },
+                    why.push_str(" · com mudanças não commitadas");
+                }
+                (path.display().to_string(), why)
+            }
+            Orphan::Prunable { repo, count } => (
+                repo_name(repo),
+                format!(
+                    "{count} registro{} de worktree sem pasta",
+                    if *count > 1 { "s" } else { "" }
+                ),
             ),
             Orphan::Inventory { branch, .. } => (
                 branch.clone(),
@@ -1149,16 +1169,26 @@ impl Orphan {
 
     pub fn remove(&self) -> Result<(), String> {
         match self {
-            Orphan::Worktree { repo, path, .. } => {
-                git_err(
-                    repo,
-                    &["worktree", "remove", "--force", &path.to_string_lossy()],
-                )?;
-                if let Some(parent) = path.parent() {
+            Orphan::Worktree {
+                repo, path, dirty, ..
+            } => {
+                let path_arg = path.to_string_lossy();
+                let mut args = vec!["worktree", "remove"];
+                // sem --force o próprio git recusa se a worktree limpa ganhou mudanças
+                if *dirty {
+                    args.push("--force");
+                }
+                args.push(&path_arg);
+                git_err(repo, &args)?;
+                if let Some(parent) = path
+                    .parent()
+                    .filter(|p| p.extension().is_some_and(|x| x == "wt"))
+                {
                     let _ = std::fs::remove_dir(parent);
                 }
                 Ok(())
             }
+            Orphan::Prunable { repo, .. } => git_err(repo, &["worktree", "prune"]),
             Orphan::Inventory { id, .. } => {
                 std::fs::remove_file(data_dir().join(format!("{id}.json")))
                     .map_err(|e| e.to_string())
@@ -1174,8 +1204,51 @@ impl Orphan {
     }
 }
 
-/// Compara o disco com os inventários nos repositórios dados (os das features e os abertos no herdr).
-pub fn orphans(repos: &[PathBuf]) -> Vec<Orphan> {
+/// Repositórios direto em `root` (pasta `.git` de verdade; worktree tem `.git` arquivo).
+pub fn repos_under(root: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join(".git").is_dir())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Tamanho em disco sem seguir links; o que não dá para ler conta 0.
+pub fn dir_size(path: &Path) -> u64 {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !m.is_dir() {
+        return m.len();
+    }
+    std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| dir_size(&e.path()))
+        .sum()
+}
+
+pub fn fmt_size(b: u64) -> String {
+    const MB: u64 = 1 << 20;
+    if b >= 1 << 30 {
+        format!("{:.1} GB", b as f64 / (1u64 << 30) as f64).replace('.', ",")
+    } else if b >= MB {
+        format!("{} MB", (b + MB / 2) / MB)
+    } else {
+        format!("{} KB", b.div_ceil(1024))
+    }
+}
+
+pub const SCAN_JOBS: usize = 8;
+
+/// Compara o disco com os inventários. Worktrees soltas em `active` e `wt_repos`, menos as que contêm uma pasta de `in_use`;
+/// refs, branches e compose só em `active` (os das features e os abertos no herdr).
+pub fn orphans(active: &[PathBuf], wt_repos: &[PathBuf], in_use: &[PathBuf]) -> Vec<Orphan> {
     let invs = inventories();
     let known_paths: Vec<&Path> = invs
         .iter()
@@ -1190,42 +1263,65 @@ pub fn orphans(repos: &[PathBuf]) -> Vec<Orphan> {
             });
         }
     }
-    let mut repos: Vec<PathBuf> = repos
+    let mut repos: Vec<PathBuf> = active
         .iter()
         .cloned()
         .chain(invs.iter().map(|i| i.repo.clone()))
         .collect();
     repos.sort();
     repos.dedup();
-    for repo in &repos {
+    let mut all = repos.clone();
+    all.extend(wt_repos.iter().cloned());
+    all.sort();
+    all.dedup();
+    for repo in &all {
         let wt_dir = worktree_path(repo, "x")
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let list = git(repo, &["worktree", "list", "--porcelain"]).unwrap_or_default();
         let mut wt_branches = Vec::new();
-        for block in list.split("\n\n") {
-            let path = block
-                .lines()
-                .find_map(|l| l.strip_prefix("worktree "))
-                .map(PathBuf::from);
-            if let Some(b) = block
+        let mut prunable = 0;
+        // o primeiro bloco é o próprio repo
+        for block in list.split("\n\n").skip(1) {
+            let branch = block
                 .lines()
                 .find_map(|l| l.strip_prefix("branch refs/heads/"))
-            {
-                wt_branches.push(b.to_string());
+                .map(String::from);
+            if let Some(b) = &branch {
+                wt_branches.push(b.clone());
             }
-            if let Some(path) =
-                path.filter(|p| p.starts_with(&wt_dir) && !known_paths.contains(&p.as_path()))
-            {
-                let dirty =
-                    git(&path, &["status", "--porcelain"]).is_some_and(|s| !s.trim().is_empty());
-                out.push(Orphan::Worktree {
-                    repo: repo.clone(),
-                    path,
-                    dirty,
-                });
+            if block.lines().any(|l| l.starts_with("prunable")) {
+                prunable += 1;
+                continue;
             }
+            let Some(path) = block
+                .lines()
+                .find_map(|l| l.strip_prefix("worktree "))
+                .map(PathBuf::from)
+            else {
+                continue;
+            };
+            if known_paths.contains(&path.as_path()) || in_use.iter().any(|u| u.starts_with(&path))
+            {
+                continue;
+            }
+            out.push(Orphan::Worktree {
+                repo: repo.clone(),
+                path,
+                branch,
+                dirty: true,
+                size: None,
+            });
+        }
+        if prunable > 0 {
+            out.push(Orphan::Prunable {
+                repo: repo.clone(),
+                count: prunable,
+            });
+        }
+        if repos.binary_search(repo).is_err() {
+            continue;
         }
         for r in git(
             repo,
@@ -1274,7 +1370,28 @@ pub fn orphans(repos: &[PathBuf]) -> Vec<Orphan> {
             }
         }
     }
+    mark_dirty(&mut out);
     out
+}
+
+/// `git status` de cada worktree, `SCAN_JOBS` por vez: são centenas, e uma a uma leva minutos.
+fn mark_dirty(found: &mut [Orphan]) {
+    let queue = std::sync::Mutex::new(found.iter_mut());
+    std::thread::scope(|s| {
+        for _ in 0..SCAN_JOBS {
+            s.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some(o) = next else { return };
+                    if let Orphan::Worktree { path, dirty, .. } = o {
+                        // sem resposta do git, conta como suja: vem desmarcada
+                        *dirty = git(path, &["status", "--porcelain"])
+                            .is_none_or(|s| !s.trim().is_empty());
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// (nome, primeiro arquivo do compose) dos projetos parados.
@@ -1792,11 +1909,56 @@ mod tests {
                 "main",
             ],
         );
-        let o = orphans(std::slice::from_ref(&repo));
+        let usada = root.join("usada");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "usada",
+                &usada.to_string_lossy(),
+                "main",
+            ],
+        );
+        let sumiu = root.join("sumiu");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "sumiu",
+                &sumiu.to_string_lossy(),
+                "main",
+            ],
+        );
+        std::fs::remove_dir_all(&sumiu).unwrap();
+        let o = orphans(std::slice::from_ref(&repo), &[], &[usada.join("src")]);
         assert!(o.contains(&Orphan::Worktree {
             repo: repo.clone(),
             path: wt.clone(),
-            dirty: false
+            branch: Some("feat/sobra".into()),
+            dirty: false,
+            size: None,
+        }));
+        // worktree solta fora de `<repo>.wt/` também aparece; a com pane aberto não
+        assert!(o.contains(&Orphan::Worktree {
+            repo: repo.clone(),
+            path: fora.clone(),
+            branch: Some("minha".into()),
+            dirty: false,
+            size: None,
+        }));
+        assert!(
+            !o.iter()
+                .any(|x| matches!(x, Orphan::Worktree { path, .. } if *path == usada))
+        );
+        assert!(o.contains(&Orphan::Prunable {
+            repo: repo.clone(),
+            count: 1
         }));
         assert!(o.contains(&Orphan::Ref {
             repo: repo.clone(),
@@ -1806,11 +1968,7 @@ mod tests {
             repo: repo.clone(),
             name: "velha".into()
         }));
-        // worktree fora de `<repo>.wt/` não é do Maestro; branch em uso por worktree também não sai
-        assert!(
-            !o.iter()
-                .any(|x| matches!(x, Orphan::Worktree { path, .. } if *path == fora))
-        );
+        // branch em uso por worktree não sai
         assert!(!o.iter().any(
             |x| matches!(x, Orphan::Branch { name, .. } if name == "minha" || name == "feat/sobra")
         ));
@@ -1822,17 +1980,63 @@ mod tests {
             .safe()
         );
         // só o que é deste repo de teste: inventários e composes reais da máquina não entram
-        let mine = |x: &Orphan| matches!(x, Orphan::Worktree { repo: r, .. } | Orphan::Ref { repo: r, .. } if *r == repo);
+        let mine = |x: &Orphan| matches!(x, Orphan::Worktree { repo: r, .. } | Orphan::Ref { repo: r, .. } | Orphan::Prunable { repo: r, .. } if *r == repo);
         for x in o.iter().filter(|x| x.safe() && mine(x)) {
             x.remove().unwrap();
         }
         assert!(
-            orphans(std::slice::from_ref(&repo))
-                .iter()
-                .filter(|x| mine(x))
-                .all(|x| !x.safe())
+            orphans(
+                std::slice::from_ref(&repo),
+                &[],
+                std::slice::from_ref(&usada)
+            )
+            .iter()
+            .filter(|x| mine(x))
+            .all(|x| !x.safe())
         );
+        // a branch fica e a pasta que continha a worktree solta também
+        assert!(!fora.exists() && root.exists());
+        let branches = Command::new("git")
+            .args(["-C", &repo.to_string_lossy(), "branch", "--list", "minha"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&branches.stdout).contains("minha"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repos_under_pula_worktree_e_pasta_comum() {
+        let root = std::env::temp_dir().join(format!("maestro-ru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("app/.git")).unwrap();
+        std::fs::create_dir_all(root.join("app-x")).unwrap();
+        std::fs::write(root.join("app-x/.git"), "gitdir: ../app/.git/worktrees/x").unwrap();
+        std::fs::create_dir_all(root.join("notas")).unwrap();
+        assert_eq!(repos_under(&root), vec![root.join("app")]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dir_size_nao_segue_link() {
+        let root = std::env::temp_dir().join(format!("maestro-ds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("d/sub")).unwrap();
+        std::fs::write(root.join("d/a"), [0u8; 10]).unwrap();
+        std::fs::write(root.join("d/sub/b"), [0u8; 5]).unwrap();
+        std::fs::write(root.join("grande"), vec![0u8; 4096]).unwrap();
+        std::os::unix::fs::symlink(root.join("grande"), root.join("d/link")).unwrap();
+        let link = std::fs::symlink_metadata(root.join("d/link"))
+            .unwrap()
+            .len();
+        assert_eq!(dir_size(&root.join("d")), 15 + link);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tamanho_legivel() {
+        assert_eq!(fmt_size(45 << 20), "45 MB");
+        assert_eq!(fmt_size((12 << 30) / 10), "1,2 GB");
+        assert_eq!(fmt_size(1500), "2 KB");
     }
 
     #[test]

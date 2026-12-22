@@ -211,6 +211,18 @@ pub fn focused_cwd(panes: &Value, workspace: Option<&str>) -> Option<String> {
         .map(String::from)
 }
 
+/// cwd de todo pane, o do processo em primeiro plano e o do shell.
+pub fn pane_cwds(panes: &Value) -> Vec<std::path::PathBuf> {
+    panes["panes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| [p["foreground_cwd"].as_str(), p["cwd"].as_str()])
+        .flatten()
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
 /// O cwd de cada workspace: o do pane em foco nele, ou o do primeiro pane.
 pub fn workspace_cwds(panes: &Value) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
