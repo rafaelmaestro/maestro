@@ -25,6 +25,7 @@ mod mergeavel;
 mod mouse;
 mod mr;
 mod mr_notify;
+mod mr_pace;
 mod mr_tab;
 mod mrs;
 mod mrs_view;

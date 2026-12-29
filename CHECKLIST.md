@@ -583,3 +583,15 @@ Extensão do protótipo (não existe no aprovado): https://claude.ai/artifact/6i
 - [x] Texto no prompt do Nitzsche e da gaveta; marcador escrito no MR não expande
 - [x] README
 - [x] PR com CI verde (#108)
+
+## Ritmo de MRs
+
+Extensão do protótipo (não existe no aprovado): https://claude.ai/artifact/MZ1g32agi14L2ZdLipPaqG
+
+- [x] Contagem por semana, mês e dia numa consulta só, com teste
+- [x] Falha do GraphQL traz o motivo do glab e nunca vira zero
+- [x] Faixa na aba Meus e meta em `MAESTRO_MR_GOAL`
+- [x] README
+- [x] App de teste com prints (abaixo da meta, meta batida, lista vazia, falha, janela estreita)
+- [x] cargo test, clippy, fmt
+- [ ] PR com CI verde

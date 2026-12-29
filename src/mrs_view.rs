@@ -12,6 +12,7 @@ use crate::{
     form::{FieldEvent, TextField, button, checkbox},
     mr::Status,
     mr_notify::{self, Notice},
+    mr_pace::{self, Pace},
     mrs::{self, Draft, Finding, MergeOpts, Opened, Row, Run},
     theme::{self, Theme},
     tour::{self, Anchors},
@@ -142,6 +143,7 @@ pub struct MrsView {
     nz: HashMap<String, (String, crate::agents::Pose, String)>,
     /// relatório salvo do Nitzsche na gaveta: (`path!iid`, sha revisada) para os rascunhos caírem nas linhas certas
     report_sha: Option<(String, String)>,
+    pace: Option<Result<Pace, String>>,
 }
 
 impl EventEmitter<Event> for MrsView {}
@@ -290,6 +292,7 @@ impl MrsView {
             poses: agent_poses(),
             nz: reviewer_poses(),
             report_sha: None,
+            pace: None,
         }
     }
 
@@ -325,7 +328,22 @@ impl MrsView {
         })
     }
 
+    fn count_pace(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let (today, new) = cx
+                .background_executor()
+                .spawn(async { mr_pace::read() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.pace = Some(mr_pace::keep(this.pace.take(), &today, new));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.count_pace(cx);
         let me = self.me.clone();
         cx.spawn(async move |this, cx| {
             let (me, lists) = cx
@@ -1662,7 +1680,115 @@ impl MrsView {
             .flex()
             .flex_col()
             .child(bar)
+            .when(self.tab == Tab::Mine, |d| d.child(self.pace_bar()))
             .child(list)
+    }
+
+    fn pace_bar(&self) -> Div {
+        let t = &self.theme;
+        let bar = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(18.))
+            .gap_y(px(6.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(t.line)
+            .text_size(px(13.));
+        let p = match &self.pace {
+            None => return bar.text_color(t.muted).child("Contando os seus MRs…"),
+            Some(Err(e)) => {
+                return bar
+                    .text_color(t.muted)
+                    .child(format!("Não deu para contar os seus MRs: {e}"));
+            }
+            Some(Ok(p)) => p,
+        };
+        let goal = mr_pace::goal();
+        let hit = p.week() >= goal;
+        let num = |s: String| {
+            div()
+                .font_family(t.mono.clone())
+                .text_size(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .child(s)
+        };
+        let stat = |label: &str, n: u64| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(label.to_string())
+                .child(num(n.to_string()))
+        };
+        let top = p.weeks.iter().copied().max().unwrap_or(0).max(1);
+        let last = p.weeks.len() - 1;
+        let weeks = p.weeks.iter().enumerate().map(|(i, &n)| {
+            let color = match (n >= goal, i == last) {
+                (true, _) => t.ok,
+                (_, true) => t.accent,
+                _ => t.comment,
+            };
+            div()
+                .w(px(20.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .w(px(12.))
+                        .h(px((n as f32 / top as f32 * 22.).max(1.)))
+                        .rounded_t(px(2.))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .font_family(t.mono.clone())
+                        .text_size(px(10.))
+                        .line_height(px(13.))
+                        .text_color(t.muted)
+                        .child(n.to_string()),
+                )
+        });
+        bar.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child("Semana")
+                .child(num(format!("{}/{goal}", p.week())))
+                .child(
+                    div()
+                        .w(px(120.))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .overflow_hidden()
+                        .bg(t.line)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative((p.week() as f32 / goal as f32).min(1.)))
+                                .rounded(px(3.))
+                                .bg(if hit { t.ok } else { t.accent }),
+                        ),
+                )
+                .child(match goal.saturating_sub(p.week()) {
+                    0 => div().text_color(t.ok).child("meta batida"),
+                    1 => div().child("falta 1"),
+                    n => div().child(format!("faltam {n}")),
+                }),
+        )
+        .child(div().text_color(t.muted).child(p.states()))
+        .child(stat("Hoje", p.today))
+        .child(stat("Semana passada", p.last_week()))
+        .child(stat(p.month_name(), p.month))
+        .child(stat("Média", p.average()).child("por semana"))
+        .child(div().flex_1())
+        .child(div().flex().items_end().gap(px(4.)).children(weeks))
     }
 
     fn empty(&self, title: String, text: String) -> Div {

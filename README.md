@@ -61,6 +61,7 @@ O Maestro não tem editor próprio: ele abre o que você já usa.
 <img src="docs/media/mrs.gif" alt="Revisão de MR lado a lado" width="100%">
 
 - **Inbox:** *Para revisar*, *Revisados*, *Meus* e o seu grupo, com o estado do CI e um aviso de commits novos desde a sua última revisão.
+- **Ritmo de MRs:** em *Meus*, uma faixa mostra quantos MRs você abriu na semana contra a meta (15, ou `MAESTRO_MR_GOAL`), hoje, na semana passada, no mês e em média, com uma barra para cada uma das últimas 8 semanas e a atual. Conta todo MR que você criou, inclusive os fechados sem merge.
 - **Diff:** lado a lado por padrão (`S` alterna para unificado), arquivos colapsáveis e **Ocultar gerados** (lockfiles, snapshots, minificados).
 - **Comentários:** rascunho numa linha (`C`), **Responder** em threads e **Resolver**. Tudo sai como **uma review só** no **Publicar** (`Ctrl+⏎`).
 - **Aprovar** e **Merge** com squash e opção de apagar a branch. O botão fica apagado, com o motivo, quando o GitLab não permite.
@@ -213,6 +214,7 @@ Variáveis de ambiente:
 |---|---|
 | `MAESTRO_REPOS` | pasta onde ficam os seus repositórios (inbox de MRs, News, repos extras) |
 | `MAESTRO_MR_GROUP` | grupo do GitLab cuja aba aparece na inbox de MRs |
+| `MAESTRO_MR_GOAL` | meta de MRs abertos por semana (padrão 15) |
 | `MAESTRO_VAULT` | pasta do vault (padrão `~/vault`) |
 | `MAESTRO_HERDR_SESSION` | sessão do herdr usada pelo terminal |
 | `MAESTRO_PRC` | caminho do `prc.json` |
