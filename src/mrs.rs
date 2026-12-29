@@ -609,9 +609,25 @@ pub fn write(method: &str, endpoint: &str, body: &Value) -> Result<Value, String
         };
     }
     if endpoint == "graphql" {
-        return gql_ok(&text);
+        return gql_ok(&text).map_err(|e| {
+            if e.is_empty() {
+                glab_reason(&out.stderr)
+            } else {
+                e
+            }
+        });
     }
     created_id(&text).map(|_| serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// A primeira linha que diz algo no stderr do glab.
+fn glab_reason(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("glab falhou")
+        .into()
 }
 
 /// O GraphQL responde 200 com `errors` no corpo, no topo ou dentro da mutation.
@@ -1435,6 +1451,16 @@ mod tests {
                 && fourth.contains("\"should_remove_source_branch\":true")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn motivo_da_falha_do_graphql_sem_corpo() {
+        assert_eq!(gql_ok("").unwrap_err(), "");
+        assert_eq!(
+            glab_reason(b"\nproxyconnect tcp: connection refused\n"),
+            "proxyconnect tcp: connection refused"
+        );
+        assert_eq!(glab_reason(b""), "glab falhou");
     }
 
     #[test]

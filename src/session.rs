@@ -336,7 +336,7 @@ fn today() -> String {
 }
 
 /// Dias desde 1970-01-01 → data (algoritmo de Howard Hinnant).
-fn civil(days: i64) -> String {
+pub(crate) fn civil(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
