@@ -594,4 +594,4 @@ Extensão do protótipo (não existe no aprovado): https://claude.ai/artifact/MZ
 - [x] README
 - [x] App de teste com prints (abaixo da meta, meta batida, lista vazia, falha, janela estreita)
 - [x] cargo test, clippy, fmt
-- [ ] PR com CI verde
+- [x] PR com CI verde (#109)
