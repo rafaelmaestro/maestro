@@ -576,3 +576,10 @@ Extensão do protótipo (não existe no aprovado): https://claude.ai/artifact/6i
 - [x] cargo test, clippy, fmt
 - [x] App de teste com prints (menu na aba e na lateral, Esc/setas, marca volta ao reiniciar e some ao fechar, busca por mensagem, PORT=4123 na feature reaberta, sessão já aberta só foca)
 - [x] PR com CI verde (#105)
+
+## Nitzsche: instruções por autor
+
+- [x] `author_instructions` no ai-review.json, com teste
+- [x] Texto no prompt do Nitzsche e da gaveta; marcador escrito no MR não expande
+- [x] README
+- [x] PR com CI verde (#108)

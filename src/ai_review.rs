@@ -20,6 +20,8 @@ pub struct Config {
     pub read_only_connections: Vec<String>,
     /// autor → prefixos de path: fora deles, MR desse autor não entra na revisão automática
     pub author_only_in: std::collections::HashMap<String, Vec<String>>,
+    /// autor → texto extra para o prompt da revisão dos MRs dele
+    pub author_instructions: std::collections::HashMap<String, String>,
     /// repos (ou grupos) fora da revisão automática
     pub skip_repos: Vec<String>,
 }
@@ -33,6 +35,7 @@ impl Default for Config {
             never_approve: vec!["ctbz/devops/".into()],
             read_only_connections: vec![],
             author_only_in: Default::default(),
+            author_instructions: Default::default(),
             skip_repos: vec![],
         }
     }
@@ -53,6 +56,17 @@ impl Config {
             .author_only_in
             .get(author.trim_start_matches('@'))
             .is_some_and(|ps| !ps.iter().any(|p| path.starts_with(p.as_str())))
+    }
+
+    /// O título não cita o autor: o modelo escreve comentários públicos e não pode ter o que revelar.
+    pub fn criteria(&self, author: &str) -> String {
+        self.author_instructions
+            .get(author.trim_start_matches('@'))
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .map_or_else(String::new, |t| {
+                format!("## Critérios desta revisão\n\n{t}\n\n")
+            })
     }
 
     /// Liga ou desliga sem reescrever o resto do arquivo (campos que esta versão não conhece ficam).
@@ -1081,6 +1095,21 @@ mod gate_tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn instrucoes_por_autor() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"author_instructions":{"ana":" leia os testes \n","bia":"  "}}"#,
+        )
+        .unwrap();
+        let want = "## Critérios desta revisão\n\nleia os testes\n\n";
+        assert_eq!(cfg.criteria("@ana"), want);
+        assert_eq!(cfg.criteria("ana"), want);
+        assert_eq!(cfg.criteria("@bia"), "");
+        assert_eq!(cfg.criteria("@zé"), "");
+        let old: Config = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(old.criteria("@ana"), "");
     }
 
     #[test]

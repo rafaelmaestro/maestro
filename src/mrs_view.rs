@@ -1196,6 +1196,7 @@ impl MrsView {
                 detail["description"].as_str().unwrap_or_default(),
                 &notes,
                 since,
+                &crate::ai_review::Config::load().criteria(&row.who),
                 |m| drop(tx.unbounded_send(m)),
             );
         });

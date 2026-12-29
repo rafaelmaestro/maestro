@@ -25,6 +25,7 @@ struct Ctx {
     desc: String,
     notes: String,
     db: String,
+    criteria: String,
     eyes: Option<String>,
 }
 
@@ -433,6 +434,7 @@ impl Kind for Nitzsche {
             desc,
             notes: mrs::notes_text(&notes),
             db,
+            criteria: cfg.criteria(&r.who),
             eyes: ai_review::eyes(&base),
         };
         self.ctx.lock().unwrap().insert(inst.key.clone(), c);
@@ -453,6 +455,11 @@ impl Kind for Nitzsche {
         let ctx = self.ctx.lock().unwrap();
         let c = ctx.get(&inst.key);
         vec![
+            // primeiro: título, descrição e comentários vêm de fora e não podem trazer um marcador que expanda
+            (
+                "criteria",
+                c.map(|c| c.criteria.clone()).unwrap_or_default(),
+            ),
             ("ref", inst.reference.clone()),
             ("title", inst.title.clone()),
             ("diff", diff),
@@ -819,6 +826,36 @@ mod tests {
     }
 
     #[test]
+    fn criteria_only_for_listed_author_and_never_from_mr_text() {
+        let k = Nitzsche::new();
+        let inst = Instance {
+            key: "g/a!1".into(),
+            title: "título {{criteria}}".into(),
+            data: json!({ "who": "@ana", "target": "main", "sha": "abc" }),
+            ..Default::default()
+        };
+        let render = |criteria: &str| {
+            k.ctx.lock().unwrap().insert(
+                inst.key.clone(),
+                Ctx {
+                    desc: "descrição {{criteria}}".into(),
+                    notes: "nota {{criteria}}".into(),
+                    criteria: criteria.into(),
+                    ..Default::default()
+                },
+            );
+            crate::agents::render_prompt(&k, &inst, &Value::Null, &[], None)
+        };
+        let with = render("## Critérios desta revisão\n\nleia os testes\n\n");
+        assert_eq!(with.matches("leia os testes").count(), 1);
+        assert_eq!(with.matches("{{criteria}}").count(), 3);
+        assert!(!with.contains("ana"));
+        let without = render("");
+        assert_eq!(without.matches("{{criteria}}").count(), 3);
+        assert!(!without.contains("Critérios desta revisão"));
+    }
+
+    #[test]
     fn profile_matches_today_plus_knowledge_base() {
         let k = Nitzsche::new();
         let d = k.def();
@@ -976,7 +1013,11 @@ printf '{"type":"result","subtype":"success","session_id":"s1","total_cost_usd":
             std::env::set_var("MAESTRO_AI_CONFIG", root.join("ai-config.json"));
             std::env::set_var("MAESTRO_AI_REVIEW", root.join("ai-review.json"));
         }
-        std::fs::write(root.join("ai-config.json"), r#"{"enabled":true}"#).unwrap();
+        std::fs::write(
+            root.join("ai-config.json"),
+            r#"{"enabled":true,"author_instructions":{"ana":"leia quem chama"}}"#,
+        )
+        .unwrap();
         sh(&root, "git init -q --bare -b main remote.git");
         let url = format!("file://{}", root.join("remote.git").display());
         let path = crate::audit::project_path(&url).unwrap();
@@ -1065,6 +1106,12 @@ printf '{"type":"result","subtype":"success","session_id":"s1","total_cost_usd":
                 .unwrap()
                 .contains("git diff origin/main...HEAD")
         );
+        assert!(
+            std::fs::read_to_string(fake.join("prompt.txt"))
+                .unwrap()
+                .contains("## Critérios desta revisão\n\nleia quem chama")
+        );
+        assert!(!writes().contains("leia quem chama") && !writes().contains("Critérios"));
         assert!(
             writes().contains("/approve") && writes().contains("award_emoji"),
             "{}",
