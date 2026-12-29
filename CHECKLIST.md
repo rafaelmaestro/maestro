@@ -582,4 +582,4 @@ Extensão do protótipo (não existe no aprovado): https://claude.ai/artifact/6i
 - [x] `author_instructions` no ai-review.json, com teste
 - [x] Texto no prompt do Nitzsche e da gaveta; marcador escrito no MR não expande
 - [x] README
-- [ ] PR com CI verde
+- [x] PR com CI verde (#108)
