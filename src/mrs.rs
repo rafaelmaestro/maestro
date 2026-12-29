@@ -219,6 +219,7 @@ pub fn prompt(
     desc: &str,
     notes: &str,
     since: Option<&str>,
+    criteria: &str,
 ) -> String {
     let diff = match since {
         Some(sha) => {
@@ -232,7 +233,7 @@ pub fn prompt(
     format!(
         "Revise o MR !{iid}: \"{title}\". O diff é: {diff}
 
-Descrição escrita pelo autor:
+{criteria}Descrição escrita pelo autor:
 <<<DESC
 {desc}
 DESC
@@ -994,6 +995,7 @@ pub fn review(
     desc: &str,
     notes: &Value,
     since: Option<String>,
+    criteria: &str,
     send: impl Fn(Run),
 ) {
     use std::io::{BufRead, Write};
@@ -1049,6 +1051,7 @@ pub fn review(
         desc,
         &notes_text(notes),
         since.as_deref(),
+        criteria,
     );
     if let Some(mut s) = child.stdin.take() {
         let _ = s.write_all(p.as_bytes());
@@ -1237,7 +1240,12 @@ mod tests {
                 && t.contains("@ana em a.ts:3")
                 && !t.contains("\nx\n")
         );
-        assert!(prompt(1, "t", "main", "d", &t, None).contains("@GitLabDuo"));
+        let plain = prompt(1, "t", "main", "d", &t, None, "");
+        assert!(plain.contains("@GitLabDuo") && !plain.contains("Critérios"));
+        assert!(
+            prompt(1, "t", "main", "d", &t, None, "## Critérios\n\nx\n\n")
+                .contains("## Critérios\n\nx\n\nDescrição escrita")
+        );
         // 8
         let mut f = vec![
             Finding {
