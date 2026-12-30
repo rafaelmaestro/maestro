@@ -484,6 +484,11 @@ impl State {
     pub fn key(agent: &str, inst: &str) -> String {
         format!("{agent}:{inst}")
     }
+
+    /// Instância de agente que saiu do app não tem quem a remova no `apply`.
+    pub fn retain_agents(&mut self, names: &[&str]) {
+        self.insts.retain(|_, i| names.contains(&i.agent.as_str()));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1068,6 +1073,20 @@ mod tests {
             2.0
         );
         assert!(AgentDef::load(r#"{"name":"x"}"#, "").0.mcp_strict);
+    }
+
+    #[test]
+    fn retain_drops_removed_agents() {
+        let mut st = State::default();
+        for a in ["atual", "extinto"] {
+            let i = Inst {
+                agent: a.into(),
+                ..Inst::default()
+            };
+            st.insts.insert(State::key(a, "1"), i);
+        }
+        st.retain_agents(&["atual"]);
+        assert_eq!(st.insts.keys().collect::<Vec<_>>(), ["atual:1"]);
     }
 
     #[test]

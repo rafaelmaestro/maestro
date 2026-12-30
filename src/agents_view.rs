@@ -120,6 +120,8 @@ impl AgentsView {
         let _ = std::fs::remove_file(old);
         let mut state = State::load();
         crate::nitzsche::migrate(&mut state);
+        let names: Vec<&str> = kinds.iter().map(|k| k.def().name.as_str()).collect();
+        state.retain_agents(&names);
         let answer =
             cx.new(|cx| TextField::new(theme.clone(), "", "Sua resposta…", false, false, cx));
         cx.subscribe(&answer, |this, _, e: &FieldEvent, cx| {

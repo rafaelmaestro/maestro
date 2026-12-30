@@ -595,3 +595,9 @@ Extensão do protótipo (não existe no aprovado): https://claude.ai/artifact/MZ
 - [x] App de teste com prints (abaixo da meta, meta batida, lista vazia, falha, janela estreita)
 - [x] cargo test, clippy, fmt
 - [x] PR com CI verde (#109)
+
+## Execuções residuais na aba Agentes
+
+- [x] Ao abrir, descarta instâncias de agentes que não existem mais, com teste
+- [x] cargo test, clippy, fmt
+- [ ] PR com CI verde
