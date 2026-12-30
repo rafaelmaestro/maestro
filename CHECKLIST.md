@@ -600,4 +600,4 @@ Extensão do protótipo (não existe no aprovado): https://claude.ai/artifact/MZ
 
 - [x] Ao abrir, descarta instâncias de agentes que não existem mais, com teste
 - [x] cargo test, clippy, fmt
-- [ ] PR com CI verde
+- [x] PR com CI verde (#110)
